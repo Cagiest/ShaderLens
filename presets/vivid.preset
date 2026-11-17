@@ -1,0 +1,8 @@
+description = Sharper image with punchier, more vibrant colors
+shaders = 2
+shader0 = ../shaders/sharpen.hlsl
+shader1 = ../shaders/color-grade.hlsl
+SHARPNESS = 0.5
+CONTRAST = 1.08
+SATURATION = 1.15
+VIBRANCE = 0.35

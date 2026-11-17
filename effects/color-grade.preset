@@ -1,0 +1,4 @@
+name = Colour grade
+description = Exposure, contrast, saturation, vibrance, temperature, tint, gamma and shadow lift. Starts neutral: move its sliders.
+shaders = 1
+shader0 = ../shaders/color-grade.hlsl

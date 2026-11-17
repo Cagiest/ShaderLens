@@ -1,0 +1,5 @@
+name = Sharpen
+description = Contrast-adaptive sharpening: clearer edges without halos.
+shaders = 1
+shader0 = ../shaders/sharpen.hlsl
+SHARPNESS = 0.4

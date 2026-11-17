@@ -1,0 +1,4 @@
+description = Scanlines, aperture grille, slight curvature and glow
+shaders = 1
+shader0 = ../shaders/crt.hlsl
+filter_linear0 = true

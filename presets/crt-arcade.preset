@@ -1,0 +1,10 @@
+description = Heavier arcade-monitor CRT with chunky lines and stronger curvature
+shaders = 1
+shader0 = ../shaders/crt.hlsl
+CRT_LINES = 240
+SCANLINE_STRENGTH = 0.7
+MASK_STRENGTH = 0.4
+CURVATURE = 0.08
+VIGNETTE = 0.45
+GLOW = 0.3
+CRT_BRIGHTNESS = 1.3

@@ -1,0 +1,14 @@
+name = Bloom
+description = A soft glow around bright parts of the image.
+shaders = 4
+
+# bright parts, blurred at half resolution, then added back at full size
+shader0 = ../shaders/bloom-extract.hlsl
+scale_type0 = source
+scale0 = 0.5
+shader1 = ../shaders/blur-h.hlsl
+shader2 = ../shaders/blur-v.hlsl
+shader3 = ../shaders/bloom-combine.hlsl
+scale_type3 = viewport
+
+BLOOM_INTENSITY = 0.5

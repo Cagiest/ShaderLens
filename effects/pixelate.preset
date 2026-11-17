@@ -1,0 +1,5 @@
+name = Retro pixels
+description = Chunky pixels, fewer colours and Bayer dithering.
+shaders = 1
+shader0 = ../shaders/pixelate.hlsl
+filter_linear0 = false

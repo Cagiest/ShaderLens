@@ -1,0 +1,4 @@
+description = No effect (useful for testing capture and latency)
+shaders = 1
+shader0 = ../shaders/passthrough.hlsl
+filter_linear0 = false

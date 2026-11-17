@@ -1,0 +1,4 @@
+description = Chunky pixels with limited colors and Bayer dithering
+shaders = 1
+shader0 = ../shaders/pixelate.hlsl
+filter_linear0 = false

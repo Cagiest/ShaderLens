@@ -1,0 +1,4 @@
+name = CRT screen
+description = Scanlines, aperture-grille mask, slight curvature, vignette and glow.
+shaders = 1
+shader0 = ../shaders/crt.hlsl

@@ -1,0 +1,11 @@
+description = Intel XeSS on the game image, using motion estimated by ShaderLens (runs on any D3D12 GPU)
+shaders = 1
+
+# builtin:xess runs Intel XeSS Super Resolution. Input and output are the same size; the quality
+# setting only changes the resolution XeSS reconstructs from internally:
+#   xess_quality0 = aa                 native-resolution anti-aliasing (default, sharpest)
+#                 = ultra_quality_plus  / ultra_quality / quality / balanced / performance
+#                 = ultra_performance   (lowest internal resolution, fastest, softest)
+# Unlike DLSS this does not need an RTX GPU; it uses the cross-vendor D3D12 backend.
+shader0 = builtin:xess
+xess_quality0 = aa

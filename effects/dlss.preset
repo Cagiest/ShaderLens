@@ -1,0 +1,5 @@
+name = NVIDIA DLSS (DLAA)
+description = NVIDIA DLSS anti-aliasing at full resolution, with motion estimated by ShaderLens. Needs an RTX GPU. Works best first in the list.
+shaders = 1
+shader0 = builtin:dlss
+dlss_preset0 = K

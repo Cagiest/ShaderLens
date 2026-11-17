@@ -1,0 +1,9 @@
+description = NVIDIA DLSS (DLAA) on the game image, using motion estimated by ShaderLens (needs an RTX GPU)
+shaders = 1
+
+# builtin:dlss runs DLSS at full resolution (DLAA). Options:
+#   dlss_preset0 = K               J, K (default), L or M
+#   dlss_neural_rendering0 = true  reserved for DLSS 5; reported as unavailable until NVIDIA
+#                                  publishes its API in the Streamline SDK
+shader0 = builtin:dlss
+dlss_preset0 = K

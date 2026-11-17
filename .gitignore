@@ -1,0 +1,10 @@
+﻿build/
+dist/
+*.log
+screenshots/
+
+# large prebuilt third-party binaries: shipped in the Releases zip instead
+third_party/*/bin/
+third_party/*/lib/
+third_party/migan/*.onnx
+share/

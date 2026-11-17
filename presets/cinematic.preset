@@ -1,0 +1,21 @@
+description = Bloom, warm grade, film grain, aberration and vignette (multi-pass example)
+shaders = 6
+
+# 1-3: bloom at half resolution
+shader0 = ../shaders/bloom-extract.hlsl
+scale_type0 = source
+scale0 = 0.5
+shader1 = ../shaders/blur-h.hlsl
+shader2 = ../shaders/blur-v.hlsl
+
+# 4: combine with the full-res image, back at window resolution
+shader3 = ../shaders/bloom-combine.hlsl
+scale_type3 = viewport
+
+shader4 = ../shaders/color-grade.hlsl
+shader5 = ../shaders/film.hlsl
+
+TEMPERATURE = 0.25
+CONTRAST = 1.1
+SATURATION = 0.95
+BLOOM_INTENSITY = 0.5

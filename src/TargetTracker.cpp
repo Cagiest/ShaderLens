@@ -1,0 +1,87 @@
+#include "TargetTracker.h"
+#include "WindowFinder.h"
+#include <dwmapi.h>
+
+namespace lens {
+
+static TargetTracker* g_tracker = nullptr; // WinEvent callbacks have no user pointer
+
+bool TargetTracker::Attach(HWND hwnd) {
+    Detach();
+    if (!IsWindow(hwnd)) return false;
+    m_hwnd = hwnd;
+    GetWindowThreadProcessId(hwnd, &m_pid);
+    g_tracker = this;
+
+    const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    auto hook = [&](DWORD from, DWORD to, DWORD pid) {
+        if (HWINEVENTHOOK h = SetWinEventHook(from, to, nullptr, WinEventProc, pid, 0, flags))
+            m_hooks.push_back(h);
+    };
+    hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, m_pid);
+    hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, m_pid); // destroy, show, hide
+    hook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, m_pid);
+    hook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MINIMIZEEND, m_pid); // move/size + minimize
+    hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0);          // any app gaining focus
+    m_dirty = true;
+    return true;
+}
+
+void TargetTracker::Detach() {
+    for (auto h : m_hooks) UnhookWinEvent(h);
+    m_hooks.clear();
+    m_hwnd = nullptr;
+    m_pid = 0;
+    if (g_tracker == this) g_tracker = nullptr;
+}
+
+void CALLBACK TargetTracker::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,
+                                          LONG idChild, DWORD, DWORD) {
+    TargetTracker* t = g_tracker;
+    if (!t || !t->m_hwnd) return;
+    if (event == EVENT_SYSTEM_FOREGROUND) { t->m_dirty = true; return; }
+    if (hwnd != t->m_hwnd) return;
+    if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
+    t->m_dirty = true;
+}
+
+bool TargetTracker::GetGeometry(bool includeTitleBar, TargetGeometry& out) const {
+    if (!IsAlive()) return false;
+
+    // The captured frame covers the visible window bounds (no invisible resize borders).
+    RECT frame{};
+    if (FAILED(DwmGetWindowAttribute(m_hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))))
+        GetWindowRect(m_hwnd, &frame);
+
+    RECT area = frame;
+    if (!includeTitleBar) {
+        RECT client{};
+        POINT tl{0, 0};
+        if (!GetClientRect(m_hwnd, &client) || !ClientToScreen(m_hwnd, &tl)) return false;
+        RECT c{tl.x, tl.y, tl.x + client.right, tl.y + client.bottom};
+        if (!IntersectRect(&area, &c, &frame)) return false;
+    }
+    if (area.right - area.left <= 0 || area.bottom - area.top <= 0) return false;
+
+    out.overlayRect = area;
+    out.cropInFrame = {area.left - frame.left, area.top - frame.top,
+                       area.right - frame.left, area.bottom - frame.top};
+    return true;
+}
+
+bool TargetTracker::ShouldShow(ShowWhen mode, HWND alsoForeground) const {
+    if (!IsAlive() || IsIconic(m_hwnd) || !IsWindowVisible(m_hwnd) || IsWindowCloaked(m_hwnd)) return false;
+    RECT c{};
+    if (!GetClientRect(m_hwnd, &c) || c.right <= 0 || c.bottom <= 0) return false;
+    switch (mode) {
+    case ShowWhen::Foreground: {
+        HWND fg = GetForegroundWindow();
+        return fg == m_hwnd || (alsoForeground && fg == alsoForeground);
+    }
+    case ShowWhen::Visible:
+    case ShowWhen::Always: return true;
+    }
+    return false;
+}
+
+} // namespace lens

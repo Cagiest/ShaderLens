@@ -1,0 +1,1 @@
+ORT 1.24.4 (Microsoft.ML.OnnxRuntime.DirectML), DirectML 1.15.4, MI-GAN migan_pipeline_v2.onnx (Picsart AI Research, MIT)

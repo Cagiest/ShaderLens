@@ -1,0 +1,4 @@
+name = Film look
+description = Film grain, chromatic aberration, vignette and optional letterbox bars.
+shaders = 1
+shader0 = ../shaders/film.hlsl
