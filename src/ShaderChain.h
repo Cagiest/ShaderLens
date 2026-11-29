@@ -2,8 +2,6 @@
 #include <windows.h>
 #include <d3d11_1.h>
 #include <wrl/client.h>
-#include "DlssPass.h"
-#include "XessPass.h"
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -26,9 +24,6 @@ enum class ScaleType { Source, Viewport, Absolute };
 
 struct PassDesc {
     std::filesystem::path shader;
-    std::string builtin;  // "dlss" / "xess" for `shaderN = builtin:...`, empty for HLSL passes
-    DlssSettings dlss;
-    XessSettings xess;
     bool filterLinear = true;
     bool hasScale = false;
     ScaleType typeX = ScaleType::Source, typeY = ScaleType::Source;
@@ -61,11 +56,8 @@ public:
     const std::vector<std::filesystem::path>& Effects() const { return m_effects; }
     // 0 = the preset, k = Effects()[k - 1].
     int PassStage(size_t i) const { return m_passes[i].stage; }
-    // What a pass runs: "builtin:dlss" / "builtin:xess", or the shader's full path in lower case.
-    std::wstring PassSource(size_t i) const {
-        const PassDesc& d = m_passes[i].desc;
-        return d.builtin.empty() ? ToLowerPath(d.shader) : L"builtin:" + std::wstring(d.builtin.begin(), d.builtin.end());
-    }
+    // What a pass runs: the shader's full path in lower case.
+    std::wstring PassSource(size_t i) const { return ToLowerPath(m_passes[i].desc.shader); }
     // The same for every pass a preset/effect file declares, without compiling anything.
     static std::vector<std::wstring> FileSources(const std::filesystem::path& file);
     static std::wstring ToLowerPath(const std::filesystem::path& p);
@@ -75,35 +67,7 @@ public:
     std::vector<ShaderParam>& Params() { return m_params; } // values are read every frame
     const std::filesystem::path& PresetPath() const { return m_presetPath; }
     size_t PassCount() const { return m_passes.size(); }
-    std::wstring PassName(size_t i) const {
-        const std::string& b = m_passes[i].desc.builtin;
-        if (b == "dlss") return L"NVIDIA DLSS (DLAA)";
-        if (b == "xess") return L"Intel XeSS";
-        return m_passes[i].desc.shader.stem().wstring();
-    }
-    // The builtin steps used by `builtin:dlss` / `builtin:xess` passes (owned by the app; may be unavailable).
-    void SetDlss(DlssPass* dlss) { m_dlss = dlss; }
-    void SetXess(XessPass* xess) { m_xess = xess; }
-    bool UsesDlss() const {
-        for (auto& p : m_passes)
-            if (p.desc.builtin == "dlss") return true;
-        return false;
-    }
-    bool UsesXess() const {
-        for (auto& p : m_passes)
-            if (p.desc.builtin == "xess") return true;
-        return false;
-    }
-    int XessQuality() const {
-        for (auto& p : m_passes)
-            if (p.desc.builtin == "xess") return p.desc.xess.quality;
-        return 106;
-    }
-    void SetXessQuality(int q) {
-        for (auto& p : m_passes)
-            if (p.desc.builtin == "xess") p.desc.xess.quality = q;
-        if (m_xess) m_xess->Reset();
-    }
+    std::wstring PassName(size_t i) const { return m_passes[i].desc.shader.stem().wstring(); }
     const std::vector<int>& PassParams(size_t i) const { return m_passes[i].paramIndex; }
 
     // Draws the unprocessed image over the left `split` fraction of the output, with a divider line.
@@ -115,10 +79,21 @@ public:
     // Marks the current on-disk state as seen (after a failed reload, so we don't retry in a loop).
     void AcknowledgeChanges();
 
-    // inputSeq changes whenever the game delivered a new frame (temporal steps like DLSS use it).
-    void Render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* original, UINT origW, UINT origH,
-                ID3D11RenderTargetView* output, UINT outW, UINT outH, UINT frameCount, float time,
-                unsigned long long inputSeq = 0);
+    // The in-between images of one output (one window). Each window keeps its own, so several
+    // windows of different sizes share the compiled chain without resizing these every frame.
+    struct Targets {
+        struct Image {
+            ComPtr<ID3D11Texture2D> tex;
+            ComPtr<ID3D11RenderTargetView> rtv;
+            ComPtr<ID3D11ShaderResourceView> srv;
+            UINT w = 0, h = 0;
+            DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        };
+        std::vector<Image> images; // one per pass
+    };
+
+    void Render(ID3D11DeviceContext* ctx, Targets& targets, ID3D11ShaderResourceView* original, UINT origW,
+                UINT origH, ID3D11RenderTargetView* output, UINT outW, UINT outH, UINT frameCount, float time);
 
 private:
     struct Pass {
@@ -127,10 +102,6 @@ private:
         ComPtr<ID3D11PixelShader> ps;
         std::vector<int> paramIndex; // cbuffer slot -> m_params index
         ComPtr<ID3D11Buffer> paramCB;
-        ComPtr<ID3D11Texture2D> tex;
-        ComPtr<ID3D11RenderTargetView> rtv;
-        ComPtr<ID3D11ShaderResourceView> srv;
-        UINT w = 0, h = 0;
     };
 
     bool CompilePass(Pass& pass, std::vector<ShaderParam>& params,
@@ -138,7 +109,7 @@ private:
     // Reads one preset/effect file and appends its passes (tagged with `stage`).
     bool LoadStage(const std::filesystem::path& file, int stage, std::vector<Pass>& passes,
                    std::vector<ShaderParam>& params, std::vector<std::filesystem::path>& watched, std::wstring& err);
-    void EnsureTarget(Pass& pass, UINT w, UINT h);
+    void EnsureTarget(Targets::Image& img, DXGI_FORMAT format, UINT w, UINT h);
     void DrawPass(ID3D11DeviceContext* ctx, ID3D11PixelShader* ps, ID3D11Buffer* paramCB,
                   ID3D11ShaderResourceView* src, UINT srcW, UINT srcH,
                   ID3D11ShaderResourceView* original, UINT origW, UINT origH,
@@ -150,8 +121,6 @@ private:
     ComPtr<ID3D11PixelShader> m_blit;
     ComPtr<ID3D11SamplerState> m_linear, m_point;
     ComPtr<ID3D11Buffer> m_builtins;
-    DlssPass* m_dlss = nullptr;
-    XessPass* m_xess = nullptr;
     ComPtr<ID3D11RasterizerState> m_scissorRS;
 
     std::filesystem::path m_presetPath;

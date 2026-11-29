@@ -51,7 +51,7 @@ struct Config {
 
     std::wstring launch, launchArgs, launchDir;
 
-    bool vsync = true;
+    bool vsync = false; // false: show the newest frame at once (lowest lag)
     int fpsCap = 0;
     int opacity = 100;
     bool excludeFromCapture = false;
@@ -61,7 +61,6 @@ struct Config {
     bool tray = true;
     bool hotReload = true;
     bool startDisabled = false;
-    bool streamline = true; // load NVIDIA Streamline for builtin:dlss when present
 
     Hotkey hkToggle, hkNext, hkPrev, hkReload, hkQuit, hkScreenshot, hkPanel;
     std::wstring dumpFrame;     // save the first shaded frame to this PNG

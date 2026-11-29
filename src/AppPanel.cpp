@@ -20,11 +20,6 @@ static const ImVec4 kError(1.00f, 0.45f, 0.45f, 1.00f);
 static bool Differs(float a, float b) { return std::fabs(a - b) > 1e-6f; }
 
 void App::TogglePanel() {
-    if (m_boxEditor.IsOpen()) { // the panel hotkey also finishes box drawing
-        m_boxEditor.Close();
-        OpenPanel();
-        return;
-    }
     if (m_panel.IsOpen()) ClosePanel(true);
     else OpenPanel();
 }
@@ -33,9 +28,13 @@ void App::OpenPanel(bool takeFocus) {
     RECT area{};
     HWND dpiSource = nullptr;
     TargetGeometry g;
-    if (m_tracker.IsAlive() && !IsIconic(m_tracker.Hwnd()) && m_tracker.GetGeometry(m_cfg.includeTitleBar, g)) {
+    // It opens over the window you're using (with several attached), else the first one.
+    GameWindow* game = FocusedWindow();
+    if (!game) game = PanelWindow();
+    m_panelGame = game ? game->hwnd : nullptr;
+    if (game && game->tracker.IsAlive() && !IsIconic(game->hwnd) && game->tracker.GetGeometry(m_cfg.includeTitleBar, g)) {
         area = g.overlayRect;
-        dpiSource = m_tracker.Hwnd();
+        dpiSource = game->hwnd;
     } else {
         POINT pt;
         GetCursorPos(&pt);
@@ -49,16 +48,25 @@ void App::OpenPanel(bool takeFocus) {
     m_panel.Open(m_inst, m_device.Get(), m_ctx.Get(), area, dpiSource, takeFocus);
     m_captureCount = m_renderCount = 0;
     m_fpsWindowStart = GetTickCount64();
-    m_lastPoll = 0; // re-check overlay visibility now that the panel holds focus
+    for (auto& w : m_windows) w->lastPoll = 0; // re-check overlay visibility now that the panel holds focus
     PlacePanel();
 }
 
 void App::PlacePanel() {
-    if (!m_panel.IsOpen() || !m_tracker.IsAlive()) return; // not attached: it stays where it opened
-    HWND game = m_tracker.Hwnd();
+    if (!m_panel.IsOpen()) return;
+    // With several windows attached, the panel moves to whichever one you switch to.
+    if (GameWindow* focused = WindowFor(GetForegroundWindow()); focused && focused->hwnd != m_panelGame) {
+        m_panelGame = focused->hwnd;
+        m_captureCount = m_renderCount = 0;
+        m_fpsWindowStart = GetTickCount64();
+        if (m_compare) RequestRender(); // the split view moves with it
+    }
+    GameWindow* gw = PanelWindow();
+    if (!gw || !gw->tracker.IsAlive()) return; // not attached: it stays where it opened
+    HWND game = gw->hwnd;
     TargetGeometry g{};
     bool show = !IsIconic(game) && IsWindowVisible(game) && !IsWindowCloaked(game) &&
-                m_tracker.GetGeometry(m_cfg.includeTitleBar, g);
+                gw->tracker.GetGeometry(m_cfg.includeTitleBar, g);
     if (show && m_cfg.showWhen == ShowWhen::Foreground) {
         // Goes away with the game when you switch apps; our own windows (the panel, the tray
         // menu) count as the game.
@@ -70,17 +78,18 @@ void App::PlacePanel() {
     m_panel.Follow(show ? &g.overlayRect : nullptr);
     if (!show) return;
     // UpdateOverlay has already put the overlay above the game; the panel goes above both.
-    m_panel.KeepAbove(m_overlay.Visible() ? m_overlay.Hwnd() : game, m_cfg.showWhen != ShowWhen::Visible);
+    m_panel.KeepAbove(gw->overlay.Visible() ? gw->overlay.Hwnd() : game, m_cfg.showWhen != ShowWhen::Visible);
 }
 
 void App::ClosePanel(bool returnFocusToGame) {
     if (!m_panel.IsOpen()) return;
     m_confirmOverwrite = false;
     // Hand focus back first so the game (not some random window) becomes active.
-    if (returnFocusToGame && m_tracker.IsAlive()) SetForegroundWindow(m_tracker.Hwnd());
+    GameWindow* game = PanelWindow();
+    if (returnFocusToGame && game && game->tracker.IsAlive()) SetForegroundWindow(game->hwnd);
     m_panel.Close();
-    if (m_compare) { m_compare = false; m_needsRender = true; }
-    m_lastPoll = 0;
+    if (m_compare) { m_compare = false; RequestRender(); }
+    for (auto& w : m_windows) w->lastPoll = 0;
 }
 
 void App::RenderPanel() {
@@ -96,11 +105,6 @@ void App::RenderPanel() {
         m_fpsWindowStart = now;
     }
     m_panel.Frame([this] { DrawPanel(); });
-    if (m_boxEditRequested) {
-        m_boxEditRequested = false;
-        StartBoxEditing();
-        return;
-    }
     if (m_panelCloseRequested) {
         m_panelCloseRequested = false;
         ClosePanel(true);
@@ -119,14 +123,14 @@ void App::SetParamOverride(const std::string& name, float value) {
     for (auto& [n, v] : m_cfg.params)
         if (n == w) { v = value; found = true; }
     if (!found) m_cfg.params.emplace_back(w, value);
-    m_needsRender = true;
+    RequestRender();
     m_panelDirty = true;
 }
 
 void App::RemoveParamOverride(const std::string& name) {
     std::wstring w = FromUtf8(name);
     std::erase_if(m_cfg.params, [&](auto& p) { return p.first == w; });
-    m_needsRender = true;
+    RequestRender();
     m_panelDirty = true;
 }
 
@@ -135,7 +139,8 @@ void App::DrawPanel() {
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
     std::string title = "ShaderLens";
-    if (!m_targetTitle.empty()) title += "  \xC2\xB7  " + ToUtf8(m_targetTitle);
+    std::wstring attached = AttachedSummary();
+    if (!attached.empty()) title += "  \xC2\xB7  " + ToUtf8(attached);
     title += "###ShaderLensPanel";
 
     bool open = true;
@@ -144,14 +149,30 @@ void App::DrawPanel() {
     if (ImGui::Begin(title.c_str(), &open, flags)) {
         ImGui::PushItemWidth(-ImGui::GetFontSize() * 4.5f); // leave room for labels
 
-        if (!m_tracker.IsAlive()) DrawAttachSection();
+        if (m_windows.empty()) DrawAttachSection();
 
         ImGui::SeparatorText("Effect");
         bool enabled = m_enabled;
-        if (ImGui::Checkbox("Enabled", &enabled)) SetEnabled(enabled);
-        if (m_cfg.hkToggle.Valid()) {
+        if (ImGui::Checkbox(m_windows.size() > 1 ? "Enabled (all windows)" : "Enabled", &enabled)) SetEnabled(enabled);
+        if (m_cfg.hkToggle.Valid() && m_windows.size() <= 1) {
             ImGui::SameLine();
             ImGui::TextDisabled("%s", ToUtf8(m_cfg.hkToggle.text).c_str());
+        }
+        if (GameWindow* game = PanelWindow(); game && m_windows.size() > 1) {
+            // Settings are shared; only on/off can differ per window.
+            ImGui::BeginDisabled(!m_enabled);
+            bool here = !game->off;
+            if (ImGui::Checkbox("On this window", &here)) {
+                game->off = !here;
+                game->needsRender = true;
+                UpdateOverlay(*game);
+                UpdateTooltip();
+            }
+            if (m_cfg.hkToggle.Valid()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", ToUtf8(m_cfg.hkToggle.text).c_str());
+            }
+            ImGui::EndDisabled();
         }
 
         const char* noneLabel = m_chain.Effects().empty() ? "None (off)" : "None";
@@ -180,12 +201,12 @@ void App::DrawPanel() {
         int mode = (int)m_cfg.showWhen;
         if (ImGui::Combo("Show", &mode, modes, IM_ARRAYSIZE(modes))) {
             m_cfg.showWhen = (ShowWhen)mode;
-            m_overlay.Hide();
-            UpdateOverlay();
+            HideOverlays();
+            UpdateOverlays();
             m_panelDirty = true;
         }
         if (ImGui::SliderInt("Opacity", &m_cfg.opacity, 1, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
-            m_overlay.SetOpacity(m_cfg.opacity);
+            ApplyOpacity();
             m_panelDirty = true;
         }
         if (ImGui::SliderInt("FPS cap", &m_cfg.fpsCap, 0, 240, m_cfg.fpsCap == 0 ? "off" : "%d fps",
@@ -194,11 +215,9 @@ void App::DrawPanel() {
 
         DrawParameters();
 
-        DrawUiRemoveSection();
-
         ImGui::SeparatorText("Compare");
-        if (ImGui::Checkbox("Split view (left side = original)", &m_compare)) m_needsRender = true;
-        if (m_compare && ImGui::SliderFloat("Split", &m_compareSplit, 0.0f, 1.0f, "%.2f")) m_needsRender = true;
+        if (ImGui::Checkbox("Split view (left side = original)", &m_compare)) RequestRender();
+        if (m_compare && ImGui::SliderFloat("Split", &m_compareSplit, 0.0f, 1.0f, "%.2f")) RequestRender();
 
         ImGui::SeparatorText("Performance");
         if (ImGui::BeginTable("perf", 2)) {
@@ -216,33 +235,11 @@ void App::DrawPanel() {
             row("Game frames", buf);
             snprintf(buf, sizeof buf, "%d / s", m_renderFps);
             row("Overlay frames", buf);
-            snprintf(buf, sizeof buf, "%u x %u, %zu pass%s", m_origW, m_origH, m_chain.PassCount(),
+            const GameWindow* game = PanelWindow();
+            snprintf(buf, sizeof buf, "%u x %u, %zu pass%s", game ? game->origW : 0, game ? game->origH : 0, m_chain.PassCount(),
                      m_chain.PassCount() == 1 ? "" : "es");
             row("Image", buf);
             ImGui::EndTable();
-        }
-        if (m_chain.UsesDlss()) {
-            bool ok = m_dlss.Available();
-            ImGui::PushStyleColor(ImGuiCol_Text, ok ? kAccent : kError);
-            ImGui::TextWrapped("%s", ToUtf8(m_dlss.Status()).c_str());
-            ImGui::PopStyleColor();
-        }
-        if (m_chain.UsesXess()) {
-            bool ok = m_xess.Available();
-            ImGui::PushStyleColor(ImGuiCol_Text, ok ? kAccent : kError);
-            ImGui::TextWrapped("%s", ToUtf8(m_xess.Status()).c_str());
-            ImGui::PopStyleColor();
-            if (ok) {
-                static const char* kQLabels[] = {"Native AA (sharpest)", "Ultra Quality Plus", "Ultra Quality",
-                                                 "Quality", "Balanced", "Performance", "Ultra Performance"};
-                static const int kQValues[] = {106, 105, 104, 103, 102, 101, 100};
-                int cur = m_chain.XessQuality();
-                int sel = 0;
-                for (int k = 0; k < 7; ++k)
-                    if (kQValues[k] == cur) sel = k;
-                ImGui::SetNextItemWidth(220);
-                if (ImGui::Combo("XeSS quality", &sel, kQLabels, 7)) m_chain.SetXessQuality(kQValues[sel]);
-            }
         }
 
         DrawSaveSection();
@@ -293,7 +290,7 @@ void App::DrawAttachSection() {
             viaProfile = ActivateProfile(path);
             break;
         }
-        AttachToWindow(chosen, !viaProfile);
+        if (AddWindow(chosen, !viaProfile) && viaProfile) JoinMatchingWindows(); // the game's other windows too
     }
 }
 
@@ -410,8 +407,7 @@ void App::DrawParameters() {
     ImGui::SeparatorText("Parameters");
     if (params.empty()) {
         ImGui::TextDisabled(m_chain.PassCount() > 0 ? "Nothing here has adjustable parameters."
-                            : m_ui.Active() ? "No preset or effect: only Remove UI is applied.\nPick a preset or add an effect above."
-                                            : "No preset or effect, so the game is shown as-is.\nPick a preset or add an effect above.");
+                                                    : "No preset or effect, so the game is shown as-is.\nPick a preset or add an effect above.");
         return;
     }
 
@@ -508,10 +504,10 @@ void App::DrawSaveSection() {
         ImGui::SetNextItemWidth(inputWidth);
         ImGui::InputTextWithHint("##profile", "profile name, e.g. my-game", m_newProfileName, sizeof m_newProfileName);
         ImGui::SameLine();
-        ImGui::BeginDisabled(!m_tracker.IsAlive() || !m_newProfileName[0]);
+        ImGui::BeginDisabled(m_windows.empty() || !m_newProfileName[0]);
         if (ImGui::Button("Create profile")) CreateProfile(FromUtf8(m_newProfileName));
         ImGui::EndDisabled();
-        if (!m_tracker.IsAlive()) ImGui::TextDisabled("Attach to a window first to make a profile for it.");
+        if (m_windows.empty()) ImGui::TextDisabled("Attach to a window first to make a profile for it.");
     }
 
     if (ImGui::Button("Save as default for all games")) SaveAsGlobalDefault();
@@ -545,249 +541,6 @@ void App::DrawSaveSection() {
         ImGui::PushStyleColor(ImGuiCol_Text, m_panelStatusError ? kError : kAccent);
         ImGui::TextWrapped("%s", m_panelStatus.c_str());
         ImGui::PopStyleColor();
-    }
-}
-
-void App::DrawUiRemoveSection() {
-    ImGui::SeparatorText("Remove UI");
-    if (!m_ui.ShadersOk()) {
-        ImGui::PushStyleColor(ImGuiCol_Text, kError);
-        ImGui::TextWrapped("Unavailable: %s", ToUtf8(m_ui.Error()).c_str());
-        ImGui::PopStyleColor();
-        return;
-    }
-    UiRemoveSettings& s = m_ui.Settings();
-    auto changed = [&] {
-        m_panelDirty = true;
-        m_needsRender = true;
-        UpdateOverlay(); // Remove UI alone (preset None) still needs the overlay
-    };
-
-    if (ImGui::Checkbox("Remove translucent UI", &s.enabled)) changed();
-    ImGui::TextDisabled("Box each group of see-through panels, then move the camera a little");
-    ImGui::TextDisabled("so ShaderLens can measure them.");
-    if (ImGui::Button("Draw boxes on the game (full size)")) m_boxEditRequested = true;
-    ImGui::TextDisabled("or drag on the small preview below:");
-
-    ID3D11ShaderResourceView* thumb = m_ui.Thumbnail();
-    if (!thumb || !m_origW || !m_origH) {
-        ImGui::TextDisabled("Waiting for the game image...");
-        return;
-    }
-
-    // Preview of the game; boxes are drawn and edited on it.
-    float width = ImGui::GetContentRegionAvail().x;
-    ImVec2 size(width, width * (float)m_origH / (float)m_origW);
-    ImVec2 p0 = ImGui::GetCursorScreenPos();
-    ImGui::InvisibleButton("##uipreview", size);
-    bool hovered = ImGui::IsItemHovered();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddImage((ImTextureID)(intptr_t)thumb, p0, ImVec2(p0.x + size.x, p0.y + size.y));
-    dl->AddRect(p0, ImVec2(p0.x + size.x, p0.y + size.y), IM_COL32(90, 90, 90, 255));
-
-    auto toUv = [&](ImVec2 p) {
-        return ImVec2(std::clamp((p.x - p0.x) / size.x, 0.0f, 1.0f), std::clamp((p.y - p0.y) / size.y, 0.0f, 1.0f));
-    };
-    auto toScreen = [&](float u, float v) { return ImVec2(p0.x + u * size.x, p0.y + v * size.y); };
-
-    for (int i = 0; i < (int)s.boxes.size(); ++i) {
-        const UiBox& b = s.boxes[i];
-        ImVec2 a = toScreen(b.x, b.y), c = toScreen(b.x + b.w, b.y + b.h);
-        ImU32 col = i == m_uiSelected ? IM_COL32(102, 158, 255, 255)
-                    : (b.calibrated || b.manual) ? IM_COL32(90, 220, 120, 255)
-                                                 : IM_COL32(255, 200, 80, 255);
-        dl->AddRect(a, c, col, 0, 0, i == m_uiSelected ? 2.5f : 1.5f);
-        char label[8];
-        snprintf(label, sizeof label, "%d", i + 1);
-        dl->AddText(ImVec2(a.x + 3, a.y + 1), col, label);
-    }
-
-    ImVec2 mouse = ImGui::GetIO().MousePos;
-    if (ImGui::IsItemActivated()) {
-        ImVec2 uv = toUv(mouse);
-        m_uiDragging = true;
-        m_uiDragX = uv.x;
-        m_uiDragY = uv.y;
-    }
-    if (m_uiDragging) {
-        ImVec2 uv = toUv(mouse);
-        float x0 = std::min(m_uiDragX, uv.x), x1 = std::max(m_uiDragX, uv.x);
-        float y0 = std::min(m_uiDragY, uv.y), y1 = std::max(m_uiDragY, uv.y);
-        dl->AddRect(toScreen(x0, y0), toScreen(x1, y1), IM_COL32(255, 255, 255, 220), 0, 0, 1.5f);
-        if (ImGui::IsItemDeactivated()) {
-            m_uiDragging = false;
-            bool isClick = (x1 - x0) * size.x < 5 && (y1 - y0) * size.y < 5;
-            if (isClick) {
-                m_uiSelected = -1; // click: select the box under the cursor (last drawn wins)
-                for (int i = 0; i < (int)s.boxes.size(); ++i) {
-                    const UiBox& b = s.boxes[i];
-                    if (uv.x >= b.x && uv.x <= b.x + b.w && uv.y >= b.y && uv.y <= b.y + b.h) m_uiSelected = i;
-                }
-            } else if ((int)s.boxes.size() < UiRemover::kMaxBoxes) {
-                UiBox b;
-                b.x = x0;
-                b.y = y0;
-                b.w = x1 - x0;
-                b.h = y1 - y0;
-                m_ui.SnapBox(m_ctx.Get(), b);
-                s.boxes.push_back(b);
-                m_uiSelected = (int)s.boxes.size() - 1;
-                if (!s.enabled) s.enabled = true;
-                changed();
-            } else {
-                PanelStatus("At most 8 boxes", true);
-            }
-        }
-    }
-    if (hovered && !m_uiDragging) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-
-    if (ImGui::Checkbox("Preview the result", &m_uiThumbResult)) m_uiThumbTime = 0;
-    ImGui::SameLine();
-    if (ImGui::Checkbox("Show detected text", &m_ui.showMask)) m_needsRender = true;
-
-    if (ImGui::Checkbox("AI fill for text (MI-GAN)", &m_neural.enabled)) changed();
-    ImGui::PushStyleColor(ImGuiCol_Text, m_neural.Ready() || !m_neural.enabled ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)
-                                                                              : kChanged);
-    ImGui::TextWrapped("%s", m_neural.Status().c_str());
-    ImGui::PopStyleColor();
-
-    if (m_ui.ConsumeNewlyCalibrated()) m_panelDirty = true;
-
-    if (s.boxes.empty()) return;
-    // Box settings are always on show: the selected box (the first one if none was clicked), and
-    // with several boxes a row of buttons to pick which one.
-    if (m_uiSelected < 0 || m_uiSelected >= (int)s.boxes.size()) m_uiSelected = 0;
-    if (s.boxes.size() > 1) {
-        for (int i = 0; i < (int)s.boxes.size(); ++i) {
-            char label[16];
-            snprintf(label, sizeof label, "Box %d", i + 1);
-            if (i) ImGui::SameLine();
-            if (ImGui::RadioButton(label, m_uiSelected == i)) m_uiSelected = i;
-        }
-        ImGui::TextDisabled("(or click a box on the preview)");
-    }
-
-    UiBox& box = s.boxes[m_uiSelected];
-    ImGui::Text("Box %d", m_uiSelected + 1);
-    ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Text, (box.calibrated || box.manual) ? kAccent : kChanged);
-    ImGui::TextWrapped("%s", m_ui.BoxStatus(m_uiSelected).c_str());
-    ImGui::PopStyleColor();
-
-    if (ImGui::Button("Snap to edges")) {
-        if (m_ui.SnapBox(m_ctx.Get(), box)) {
-            m_ui.ForgetCalibration(m_uiSelected);
-            changed();
-        } else {
-            PanelStatus("No clear panel outline found near the box", true);
-        }
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Measure again")) {
-        m_ui.ForgetCalibration(m_uiSelected);
-        changed();
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Delete")) {
-        s.boxes.erase(s.boxes.begin() + m_uiSelected);
-        m_uiSelected = -1;
-        changed();
-        return;
-    }
-
-    if (ImGui::Checkbox("Keep the text (remove only the see-through background)", &box.keepText)) changed();
-    if (!box.manual) {
-        float pct = box.strength * 100.0f;
-        if (ImGui::SliderFloat("Strength", &pct, 30.0f, 130.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
-            box.strength = pct / 100.0f;
-            changed();
-        }
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("How much of the measured panel to take out. Lower it if the area under the\n"
-                              "panel looks brighter or more washed out than its surroundings.");
-    }
-    if (ImGui::Checkbox("Recolour the panel", &box.recolour)) changed();
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Takes the game's panel out and draws a new one in your colour and opacity.\n"
-                          "Turn on \"Keep the text\" too to keep the text on top of it.\n"
-                          "Only parts measured as see-through panels are recoloured.");
-    if (box.recolour) {
-        ImGui::Indent();
-        if (ImGui::ColorEdit3("New colour", box.recolourColor)) changed();
-        float pct = box.recolourOpacity * 100.0f;
-        if (ImGui::SliderFloat("New opacity", &pct, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
-            box.recolourOpacity = pct / 100.0f;
-            changed();
-        }
-        if (s.boxes.size() > 1 && ImGui::Button("Use this look for all boxes")) {
-            for (UiBox& other : s.boxes) {
-                other.recolour = true;
-                for (int ch = 0; ch < 3; ++ch) other.recolourColor[ch] = box.recolourColor[ch];
-                other.recolourOpacity = box.recolourOpacity;
-            }
-            changed();
-        }
-        ImGui::Unindent();
-    }
-    if (ImGui::Checkbox("Set the panel's look by hand", &box.manual)) changed();
-    if (box.manual) {
-        float pct = box.opacity * 100.0f;
-        if (ImGui::SliderFloat("Panel opacity", &pct, 1.0f, 97.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
-            box.opacity = pct / 100.0f;
-            changed();
-        }
-        if (ImGui::ColorEdit3("Panel colour", box.color, ImGuiColorEditFlags_NoInputs)) changed();
-    }
-}
-
-void App::StartBoxEditing() {
-    TargetGeometry g;
-    if (!m_tracker.IsAlive() || IsIconic(m_tracker.Hwnd()) || !m_tracker.GetGeometry(m_cfg.includeTitleBar, g)) {
-        PanelStatus("The game window isn't available to draw on", true);
-        return;
-    }
-    ClosePanel(false);
-    m_ui.Settings().enabled = true; // collect image statistics so new boxes can snap to outlines
-    bool ok = m_boxEditor.Open(
-        m_inst, g.overlayRect, &m_ui.Settings().boxes,
-        [this](UiBox& b) { m_ui.SnapBox(m_ctx.Get(), b); },
-        [this](int i) {
-            const auto& boxes = m_ui.Settings().boxes;
-            if (i < 0 || i >= (int)boxes.size()) return 0;
-            if (boxes[i].calibrated || boxes[i].manual) return 1;
-            return m_ui.NoPanel(i) ? 2 : 0;
-        },
-        !m_boxEditTest);
-    if (!ok) {
-        OpenPanel();
-        PanelStatus("Could not open the box editor", true);
-        return;
-    }
-    m_needsRender = true;
-    UpdateOverlay();
-}
-
-void App::PollBoxEditor() {
-    if (!m_boxEditor.IsOpen()) return;
-    if (m_boxEditor.ConsumeChanged()) {
-        m_panelDirty = true;
-        m_needsRender = true;
-        UpdateOverlay();
-    }
-    ULONGLONG now = GetTickCount64();
-    if (now - m_boxEditorRefresh > 300) { // box colours follow their measurement state
-        m_boxEditorRefresh = now;
-        m_boxEditor.Refresh();
-    }
-    if (m_boxEditor.ConsumeFinished()) {
-        // Come back to the panel with the box you were last working on selected.
-        int sel = m_boxEditor.Selected();
-        int count = (int)m_ui.Settings().boxes.size();
-        m_uiSelected = sel >= 0 && sel < count ? sel : count - 1;
-        m_boxEditor.Close();
-        m_needsRender = true;
-        UpdateOverlay();
-        if (!m_boxEditTest) OpenPanel();
     }
 }
 

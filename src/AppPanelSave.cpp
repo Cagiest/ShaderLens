@@ -64,55 +64,6 @@ bool App::SaveToProfile() {
     ini.Set(L"overlay", L"fps_cap", std::to_wstring(m_cfg.fpsCap));
     ini.ReplaceKeys(L"params", ParamEntries(m_cfg.params));
 
-    // Remove UI boxes are per game, so they only live in profiles.
-    const UiRemoveSettings& ui = m_ui.Settings();
-    Ini existing;
-    bool hadSection = false;
-    if (existing.Load(m_cfg.profilePath))
-        for (auto& e : existing.Entries()) hadSection |= e.section == L"ui_remove";
-    if (ui.enabled || !ui.boxes.empty() || hadSection) {
-        std::vector<std::pair<std::wstring, std::wstring>> entries;
-        entries.emplace_back(L"enabled", ui.enabled ? L"true" : L"false");
-        entries.emplace_back(L"ai_fill", m_neural.enabled ? L"true" : L"false");
-        auto fmt = [](std::initializer_list<float> vals) {
-            std::wstring s;
-            wchar_t buf[32];
-            for (float v : vals) {
-                swprintf_s(buf, L"%.4f", v);
-                if (!s.empty()) s += L' ';
-                s += buf;
-            }
-            return s;
-        };
-        for (size_t i = 0; i < ui.boxes.size(); ++i) {
-            const UiBox& b = ui.boxes[i];
-            std::wstring key = L"box" + std::to_wstring(i);
-            entries.emplace_back(key, fmt({b.x, b.y, b.w, b.h}));
-            if (b.manual) entries.emplace_back(key + L"_manual", fmt({b.opacity, b.color[0], b.color[1], b.color[2]}));
-            if (b.keepText) entries.emplace_back(key + L"_keep_text", L"true");
-            if (std::fabs(b.strength - 1.0f) > 0.004f) entries.emplace_back(key + L"_strength", fmt({b.strength}));
-            if (b.recolour) // new panel: opacity, then colour
-                entries.emplace_back(key + L"_recolour", fmt({b.recolourOpacity, b.recolourColor[0], b.recolourColor[1],
-                                                              b.recolourColor[2]}));
-            if (b.segmented) { // where a long box was cut: axis, then each later section's start
-                std::wstring v = b.axis == 0 ? L"x" : L"y";
-                for (size_t k = 1; k < b.sections.size(); ++k) v += L" " + fmt({b.sections[k].start});
-                entries.emplace_back(key + L"_sections", v);
-            }
-            bool anyMeasured = false;
-            for (const UiSection& sec : b.sections) anyMeasured |= sec.state != 0;
-            if (anyMeasured) { // per section: state (1 panel, 2 none), linear, gain rgb, offset rgb
-                std::wstring v;
-                for (const UiSection& sec : b.sections) {
-                    if (!v.empty()) v += L"  ";
-                    v += fmt({(float)sec.state, sec.linear ? 1.0f : 0.0f, sec.gain[0], sec.gain[1], sec.gain[2],
-                              sec.offset[0], sec.offset[1], sec.offset[2]});
-                }
-                entries.emplace_back(key + L"_measured", v);
-            }
-        }
-        ini.ReplaceKeys(L"ui_remove", entries);
-    }
 
     if (!ini.Save(m_cfg.profilePath)) {
         PanelStatus("Could not write " + ToUtf8(m_cfg.profilePath.filename().wstring()), true);
@@ -178,7 +129,8 @@ bool App::SaveAsGlobalDefault() {
 
 bool App::CreateProfile(const std::wstring& rawName) {
     std::wstring name = SanitizeFileName(rawName);
-    if (name.empty() || !m_tracker.IsAlive()) return false;
+    GameWindow* game = PanelWindow();
+    if (name.empty() || !game || !game->tracker.IsAlive()) return false;
     fs::path dir = DataDir() / L"profiles";
     fs::path path = dir / (name + L".ini");
     std::error_code ec;
@@ -189,7 +141,7 @@ bool App::CreateProfile(const std::wstring& rawName) {
     fs::create_directories(dir, ec);
 
     // Match by executable and window class: both stay stable, unlike titles with version numbers.
-    WindowInfo info = DescribeWindow(m_tracker.Hwnd());
+    WindowInfo info = DescribeWindow(game->hwnd);
     IniEditor ini;
     ini.AppendLine(L"description = " + (info.title.empty() ? info.exe : info.title));
     ini.Set(L"target", L"process", info.exe);
@@ -204,7 +156,7 @@ bool App::CreateProfile(const std::wstring& rawName) {
     m_cfg.target = {};
     m_cfg.target.process = info.exe;
     m_cfg.target.className = info.className;
-    m_manualTarget = false;
+    game->manual = false; // now matched by the profile (its other windows join in too)
     m_args.push_back(L"--profile"); // so a later hot reload rebuilds from this profile
     m_args.push_back(path.wstring());
     m_newProfileName[0] = 0;
@@ -216,7 +168,7 @@ bool App::CreateProfile(const std::wstring& rawName) {
 static bool BakePasses(const std::vector<fs::path>& files, const fs::path& dst, IniEditor& out) {
     static const std::set<std::wstring> kPassKeys = {
         L"shader", L"filter_linear", L"float_framebuffer", L"srgb_framebuffer", L"scale_type", L"scale_type_x",
-        L"scale_type_y", L"scale", L"scale_x", L"scale_y", L"dlss_preset", L"dlss_neural_rendering", L"xess_quality"};
+        L"scale_type_y", L"scale", L"scale_x", L"scale_y"};
     out.Set(L"", L"shaders", L"0"); // near the top; the real count is filled in below
     int total = 0;
     for (auto& f : files) {
@@ -233,7 +185,7 @@ static bool BakePasses(const std::vector<fs::path>& files, const fs::path& dst, 
             int idx = _wtoi(e.key.c_str() + d + 1);
             if (!kPassKeys.count(prefix) || idx < 0 || idx >= count) continue;
             std::wstring value = e.value;
-            if (prefix == L"shader" && ToLower(value).rfind(L"builtin:", 0) != 0) {
+            if (prefix == L"shader") {
                 fs::path abs = (f.parent_path() / value).lexically_normal();
                 fs::path rel = abs.lexically_relative(dst.parent_path());
                 value = (rel.empty() ? abs : rel).generic_wstring();

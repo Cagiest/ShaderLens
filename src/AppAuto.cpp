@@ -38,13 +38,12 @@ bool App::TryAutoAttach() {
     // The game you're looking at wins; otherwise the first profile's largest matching window.
     for (auto& profile : m_autoProfiles) {
         for (auto& w : windows) {
-            if (!MatchesTarget(profile.target, w)) continue;
+            if (!MatchesTarget(profile.target, w) || IsExcluded(w.hwnd)) continue;
             if (w.hwnd == fg) {
                 HWND target = w.hwnd;
                 fs::path p = profile.path;
                 if (!ActivateProfile(p)) return false;
-                AttachToWindow(target, false);
-                return true;
+                return AddWindow(target, false) != nullptr;
             }
             long long area = (long long)(w.rect.right - w.rect.left) * (w.rect.bottom - w.rect.top);
             if (fallbackProfile.empty() || (profile.path == fallbackProfile && area > fallbackArea)) {
@@ -56,8 +55,7 @@ bool App::TryAutoAttach() {
     }
     if (!fallback) return false;
     if (!ActivateProfile(fallbackProfile)) return false;
-    AttachToWindow(fallback, false);
-    return true;
+    return AddWindow(fallback, false) != nullptr;
 }
 
 // Rebuilds the config as if the user had passed --profile on the command line, so the profile,
@@ -80,7 +78,7 @@ bool App::ActivateProfile(const fs::path& profile) {
     m_args = std::move(args);
     RegisterHotkeys();
     m_profileTime = FileWriteTime(m_cfg.profilePath);
-    m_overlay.SetOpacity(m_cfg.opacity);
+    ApplyOpacity();
     ApplyPresetSetting(); // also applies the profile's [params]
     Log(L"Auto mode: using profile %s", profile.filename().c_str());
     return true;
@@ -96,7 +94,7 @@ void App::RestoreBaseConfig() {
     m_cfg = std::move(cfg);
     m_args = m_baseArgs;
     RegisterHotkeys();
-    m_overlay.SetOpacity(m_cfg.opacity);
+    ApplyOpacity();
     m_autoProfilesTime = 0; // re-read profiles on the next search
 }
 

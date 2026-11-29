@@ -1,7 +1,7 @@
 # ShaderLens
 
-A ShaderGlass-style shader overlay for Windows, designed around one idea: **effects attach to a specific
-window**. Point it at Roblox, Minecraft or any other app and the shader follows that window. It moves and
+A ShaderGlass-style shader overlay for Windows: a pane of glass over a program (over each of its
+windows, if it has several) that runs its image through your shaders. It's designed around one idea: **effects attach to a specific window**. Point it at Roblox, Minecraft or any other app and the shader follows that window. It moves and
 resizes with it, hides when you minimize or alt-tab, and comes back when you return. The rest of your
 desktop stays untouched.
 
@@ -26,6 +26,12 @@ ShaderLens --process notepad.exe --preset retro-pixel --show-when visible
 * **Overlay**: a borderless `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` window with a
   flip-model swap chain. Mouse and keyboard go straight through to the game.
 * **Tracking**: out-of-context `SetWinEventHook` listeners, plus a 100 ms safety poll.
+* **Made to keep up**: each frame is drawn the moment Windows delivers it (one GPU copy, then the
+  passes) and shown without waiting for vsync, so the newest frame is always the one on screen. The
+  render thread runs at games' scheduling priority (MMCSS) and the GPU queues at most one frame.
+  With preset None (or the effect off) capture stops entirely, so the game runs exactly as without
+  ShaderLens. The log reports frame rates, frames that were replaced before they could be drawn, and
+  how long each frame took, every 10 s for the first minute after attaching.
 * **No injection**: nothing is loaded into the game process and no game memory is read. That's the same
   approach as OBS and ShaderGlass, which keeps it out of anti-cheat territory. Still no guarantee: every
   game sets its own rules.
@@ -46,10 +52,8 @@ it runs: changes apply instantly.
 presets, effects, profiles and `settings.ini` are built into it. With no `shaders\` folder next to
 it, it unpacks them to `%LOCALAPPDATA%\ShaderLens` on start (that's also where its log, screenshots
 and saved profiles go; the tray menu's **Open ShaderLens folder** opens it). A newer exe updates the
-files there that were never edited and leaves edited ones alone. On its own it has everything except
-the large optional add-ons, which report themselves as unavailable: Intel XeSS (`libxess.dll`),
-NVIDIA DLSS (`streamline\`) and the Remove UI AI fill (`onnxruntime.dll`, `DirectML.dll`, `models\`).
-Put those next to the exe to add them back. A copy for sending is kept in `share\`. Windows
+files there that were never edited and leaves edited ones alone. A copy for sending is kept in
+`share\`. Windows
 SmartScreen warns about it because it isn't code-signed: **More info → Run anyway**.
 
 ## Using it
@@ -58,15 +62,27 @@ SmartScreen warns about it because it isn't code-signed: **More info → Run any
 |---|---|
 | Double-click `ShaderLens.exe` (no arguments) | Watches for **any** game that has a profile and attaches when one is running (the focused one first); goes back to watching when it closes |
 | `ShaderLens roblox` | Uses only `profiles\roblox.ini`: waits for Roblox and attaches |
-| Tray menu or settings panel → **Attach to window** | Attach to any window by hand; the panel shows this list whenever nothing is attached |
+| Tray menu or settings panel → **Attach to window** | Attach to any window by hand. In the tray menu, tick more windows to add them and untick one to stop drawing over it; the panel shows this list whenever nothing is attached |
 | `ShaderLens --launch "C:\Games\Foo.exe" --preset vivid` | Starts the game, attaches to its window, quits when it closes |
 | `ShaderLens --list-windows` | Shows exe / class / title of every window, for writing profiles |
 | `ShaderLens --validate` | Compiles every preset and prints shader errors |
 
 **Show modes** (`--show-when`):
-* `foreground` (default): the effect is visible only while the game has focus.
-* `visible`: whenever the game is on screen; stays stacked directly above it.
+* `foreground`: the effect is visible only while the game has focus.
+* `visible` (default): whenever the game is on screen; stays stacked directly above it.
 * `always`: topmost while the game isn't minimized.
+
+**Several windows at once.** Every window that matches the target gets its own pane of glass: run two
+Roblox clients, or open a second browser window, and the effect appears on each, following each one
+on its own. A window that opens later joins within a second, and one that closes just drops out.
+All of them share one set of settings (preset, effects, parameters, show mode). The settings panel
+and the screenshot hotkey act on the window you're using, and the panel moves to whichever one you
+switch to. The toggle hotkey switches the effect for just that window (the panel's **On this
+window**); **Enabled (all windows)** and the tray's **Effect enabled** switch all of them. Each extra
+window costs one more capture and its share of GPU time (about 1 ms per frame for a typical
+preset). Windows smaller than 320×200, and dialogs or popups that belong to another window, don't
+join. Started with no target, ShaderLens uses one profile at a time: the first game it finds,
+plus that game's other windows.
 
 **Hotkeys** (edit in `settings.ini`): `Ctrl+Alt+O` settings panel · `Ctrl+Alt+S` toggle ·
 `Ctrl+Alt+←/→` previous/next preset · `Ctrl+Alt+R` reload · `Ctrl+Alt+P` screenshot of the shaded image ·
@@ -88,7 +104,7 @@ Press `Ctrl+Alt+O` in game (or use the tray menu → **Settings panel...**):
   cover it just as they cover the game.
 * **Effect**: on/off, preset, when to show the overlay, opacity, FPS cap.
 * **+ Add effect** stacks extra effects on top of the preset (or on their own, with preset None):
-  Bloom, Colour grade, CRT screen, Film look, Retro pixels, Sharpen, NVIDIA DLSS, Intel XeSS. They run
+  Bloom, Colour grade, CRT screen, Film look, Retro pixels, Sharpen. They run
   after the preset, top of the list first; the arrows reorder them and × removes one. Each effect
   gets its own group of sliders under Parameters. Effects stay on when you switch presets. An effect
   the preset already runs is greyed out, or marked "(also in the preset)" if you switch to such a
@@ -196,122 +212,6 @@ stacks after the preset. Two extra keys name them in the menu: `name = Film look
 `description = ...` (shown as a tooltip). Drop a new file in `effects\` and it appears in the menu
 the next time you open it. `ShaderLens --validate` compiles every preset and effect.
 
-## NVIDIA DLSS (`builtin:dlss`)
-
-Presets can include NVIDIA DLSS as a step, using the public
-[Streamline SDK 2.14.16](https://github.com/NVIDIA-RTX/Streamline). No ReShade and no injection
-into the game are involved. Try `dlss` (DLSS only) or `dlss-vivid` (DLSS, then sharpen + colour).
-
-```ini
-shaders = 2
-shader0 = builtin:dlss
-dlss_preset0 = K                 ; J, K (default), L or M
-shader1 = ../shaders/sharpen.hlsl
-```
-
-**How it works.** A game gives DLSS its real motion vectors and depth. ShaderLens only has the
-finished frame, so `shaders\dlss-guides.hlsl` makes its own:
-- **Motion vectors:** coarse-to-fine block matching against the previous frame.
-- **Trust mask:** marks where those vectors are unreliable (bad matches or sharp disagreement
-  between neighbours), so DLSS uses the current frame there instead of history.
-- **Depth:** a flat stand-in, since no real depth exists.
-
-DLSS then runs in DLAA mode (full resolution, no upscaling) and the result continues through the
-rest of the preset.
-
-**Requirements:** a GeForce RTX GPU and a recent driver. NVIDIA's signed runtime ships in
-`streamline\` next to the exe, and ShaderLens checks the signature before loading it. Without it
-(or with `streamline = false` in `settings.ini`), DLSS steps pass the image through unchanged and
-the panel says why.
-
-**Limits:** estimated motion is never as good as a game's own. Fast motion, repeating textures and
-transparent effects can ghost or shimmer, and the two "Motion" sliders in the panel tune the
-estimator. The panel's Performance section shows whether DLSS is running.
-
-**DLSS 5 (neural rendering):** `dlss_neural_renderingN = true` is reserved for it. NVIDIA's
-changelog lists a `sl.dlss_nr` plugin from Streamline 2.14, but the public SDK doesn't ship its
-header, guide or DLLs yet, so ShaderLens reports it as unavailable and runs DLAA. When NVIDIA
-publishes that API, it plugs into this same step.
-
-Licensing: Streamline is MIT (`third_party\streamline\LICENSE.txt`); `nvngx_dlss.dll` may be
-shipped inside an application under `nvngx_dlss.license.txt`.
-
-## Intel XeSS (`builtin:xess`)
-
-`builtin:xess` runs Intel XeSS Super Resolution (SDK 3.0.2) with the same estimated motion as the
-DLSS step. Try the `xess` or `xess-vivid` presets. It works on any Direct3D 12 GPU, not just Intel:
-XeSS's own Direct3D 11 path only supports Intel Arc, so ShaderLens runs XeSS's Direct3D 12 version
-on a private device and shares textures with its Direct3D 11 renderer (`src/XessBridge.cpp`).
-`xess_qualityN = aa` (default, native resolution) up to `ultra_performance` sets the internal
-resolution; the panel has a live quality selector. `libxess.dll` ships next to the exe (Intel
-Simplified Software License, `third_party\xess\LICENSE.txt`).
-
-## Remove UI (translucent game UI)
-
-Takes see-through UI panels out of the image, without touching the game. The Remove UI part of
-the settings panel shows a live preview of the game: drag a box around each group of panels.
-
-**How it works.** A translucent panel is the game image blended with a panel colour:
-`seen = (1 - opacity) * scene + opacity * colour`. Once opacity and colour are known, the blend is
-reversed exactly, so you get the real scene back, not a guess.
-- **Measuring a panel.** The world continues across a panel's edge, so a pixel just outside it
-  (seen clean) and one just inside (seen through the panel) usually show the same surface. Each
-  such pair is a sample of the blend. ShaderLens keeps a few seconds of pairs and fits the blend
-  with RANSAC, which ignores the pairs where the surface didn't continue. Measured values are saved
-  in the profile, so later sessions work straight away. Moving the camera gives it more variety
-  to measure from.
-- **Rows of bars.** A long box (a row or column) is cut into sections at the straight edges that
-  run across it, so each bar is measured on its own (its own opacity and colour), and the gaps
-  between bars, measured as "no panel", are left untouched. Bars that change colour are followed
-  within a few seconds. A cut must run through the box's outermost rows, so text and icons inside
-  a bar don't cut it; sections that measure the same are joined again.
-- **Boxes next to each other** (bars right under a top bar): where the strip just outside one box
-  is inside another, that strip is un-blended with the other box's measurement before it is
-  used (text there is skipped), so neighbouring panels don't throw each other off. **Box both.**
-  If only the top bar is boxed, its edge samples land on the bars below and it measures slowly
-  or not at all.
-- **Recolour the panel** (per box): instead of only removing the panel, draw a new one in your own
-  colour and opacity over the recovered game; with *Keep the text* the text stays on top. *Use this
-  look for all boxes* copies it to every box. Only parts measured as see-through are recoloured.
-- **Nearly solid panels** (over ~85% opacity) are left as drawn: almost nothing of the game shows
-  through, and un-blending would multiply every error. The same goes for faint ones (under ~8%).
-- **Standing still:** an edge sample is only kept when the picture there has changed since the
-  last one, and samples where the outside moves but the inside doesn't (text) are dropped, so a
-  still camera can't produce a false measurement.
-- **Blend model:** some games blend UI in linear light rather than on the screen values. Both are
-  fitted and the one the edge samples agree with is used. If a panel still comes out a little
-  bright or washed out, lower that box's **Strength** slider.
-- **Solid parts** (text, outlines, icons) can't be un-blended. They're the pixels the panel model
-  can't explain, which marks them precisely. Turn on *Show detected text* to see them in red.
-- **Filling them:** the **AI fill** runs MI-GAN (Picsart AI Research, MIT) through ONNX Runtime +
-  DirectML on a background thread, only on tiles that contain text. Results take a few frames, so
-  each one is slid to match the camera's movement since. When the view has changed too much (a
-  fast turn), a fast non-AI fill is used for those frames instead.
-
-Profile keys (written by *Save to profile*):
-
-```ini
-[ui_remove]
-enabled = true
-ai_fill = true
-box0 = 0.0417 0.7037 0.4375 0.2222        ; x y width height, 0..1 of the game's client area
-box0_sections = x 0.18 0.25 0.43          ; long boxes: axis, then where each later section starts
-box0_measured = 1 0 0.5 0.5 0.5 0.06 0.06 0.06  ...  ; per section: state (1 panel, 2 none), linear, gain rgb, offset rgb
-box0_strength = 0.9                       ; optional: take out a bit less than measured
-box0_recolour = 0.6 0.05 0.1 0.35         ; optional: new panel opacity, then colour r g b (0..1)
-box0_manual = 0.5 0.12 0.12 0.12          ; optional: opacity and colour set by hand instead
-box0_keep_text = true                     ; optional: keep text/icons as drawn, remove only the background
-```
-
-**Keep the text:** a per-box option that shows text, icons and outlines exactly as the game drew
-them and removes only the see-through background (no AI needed for those boxes). Boxes are drawn
-full size over the game with *Draw boxes on the game*; edges near the window's border stay on it.
-
-**Limits:** one box should cover panels that share one look; gradients or panels that fade in and
-out won't un-blend cleanly. The AI fill invents what it never saw: thin text fills well, big solid
-icons less so. The AI files (`onnxruntime.dll`, `DirectML.dll`, `models\migan_pipeline_v2.onnx`,
-about 63 MB) are optional: without them Remove UI uses the non-AI fill.
-
 ## Source layout
 
 | File | Role |
@@ -322,15 +222,6 @@ about 63 MB) are optional: without them Remove UI uses the non-AI fill.
 | `src/AppPanelSave.cpp` | Save to profile, create profile, save as preset |
 | `src/Panel.cpp` | Panel window, swap chain, ImGui context, DPI scaling, off-screen snapshot |
 | `src/GpuTimer.h` | Non-blocking GPU timestamp queries for the Performance readout |
-| `src/Streamline.cpp` | Loads NVIDIA Streamline (signature-checked, manual hooking), DLSS support check |
-| `src/DlssPass.cpp` | `builtin:dlss`: guide passes, DLSS constants/tags/evaluate, neural-rendering slot |
-| `shaders/dlss-guides.hlsl` | Motion estimation, trust mask: the inputs DLSS normally gets from a game |
-| `third_party/streamline` | Streamline 2.14.16 headers + the DLSS runtime DLLs |
-| `src/XessPass.cpp`, `src/XessBridge.cpp` | `builtin:xess`: guide passes + the D3D11/D3D12 bridge that runs XeSS |
-| `src/UiRemover.cpp` | Remove UI: panel measurement (RANSAC), un-blend, text detection, fills |
-| `shaders/ui-remove.hlsl` | Remove UI shader passes |
-| `src/NeuralFill.cpp` | AI fill worker: ONNX Runtime + DirectML + MI-GAN on tiles around text |
-| `third_party/onnxruntime`, `directml`, `migan` | ONNX Runtime 1.24.4, DirectML 1.15.4, MI-GAN model (+ licences) |
 | `src/Capture.cpp` | Windows.Graphics.Capture session for one HWND |
 | `src/TargetTracker.cpp` | WinEvent hooks, client-area geometry, show/hide rules |
 | `src/Overlay.cpp` | Click-through overlay window and swap chain |
@@ -349,7 +240,8 @@ showing it or taking focus. Handy for docs and for checking UI changes.
 
 * **Exclusive fullscreen** games can't be overlaid by any normal window. Use borderless/windowed mode.
   (Roblox and Minecraft both run windowed or borderless by default.)
-* About **one frame of added latency** (capture → shade → compose), same as ShaderGlass.
+* About **one refresh of added latency** (the game's frame is composed, captured, shaded, then composed
+  again), same as ShaderGlass. ShaderLens adds no queue on top of that unless you set `vsync = true`.
 * **High refresh rates need Windows 11 24H2 or newer.** Windows' capture API throttles to about 60
   updates/s by default; ShaderLens asks for every frame (`MinUpdateInterval`), which older Windows
   versions ignore. The log prints `Rates: game N fps, overlay N fps` so you can check.
@@ -363,24 +255,16 @@ showing it or taking focus. Handy for docs and for checking UI changes.
 2. **RetroArch shader import**: compile `.slangp`/`.slang` at runtime with glslang + SPIRV-Cross → HLSL,
    giving access to the whole libretro shader library (ShaderGlass does this conversion offline).
    Needs `PassOutputN`, `OriginalHistoryN`, `FeedbackN`, and LUT textures.
-3. **Upscaling overlays** (DLSS anti-aliasing is done, see above; still to do: an upscaling mode): render the game window at a lower internal size and scale it up
-   to fullscreen with a spatial upscaler (AMD FSR 1 EASU+RCAS, MIT-licensed, works on any GPU) or Anime4K.
-   Real DLSS/FSR 2+ need the game's motion vectors and depth, which an overlay can't get. A spatial
-   upscaler is the realistic ceiling here, plus NVIDIA's driver-level NIS/RTX Video Super Resolution
-   APIs where available.
-4. **AI / image-generation overlays**: run an ONNX model through DirectML on the captured frame (style
-   transfer, colourisation, super-resolution). Real-time is feasible for small models at reduced
-   resolution. Diffusion-style generation is currently far too slow for per-frame use, but works for
-   "re-imagine this screenshot" or slow, low-FPS stylisation.
-5. Per-monitor/desktop-region mode (ShaderGlass "glass" mode) using `WDA_EXCLUDEFROMCAPTURE`.
-6. HDR capture (`R16G16B16A16Float` frame pool) and HDR output.
-7. GPU-device-lost recovery and a shader cache for faster preset switching.
+3. **Spatial upscaling**: render the game window at a lower internal size and scale it up with
+   AMD FSR 1 (EASU+RCAS, MIT-licensed, any GPU) or Anime4K, as ordinary shader passes.
+4. Per-monitor/desktop-region mode (ShaderGlass "glass" mode) using `WDA_EXCLUDEFROMCAPTURE`.
+5. HDR capture (`R16G16B16A16Float` frame pool) and HDR output.
+6. GPU-device-lost recovery and a shader cache for faster preset switching.
 
 ## Download
 
-The ready-to-run build is on the [Releases](../../releases) page. It includes the NVIDIA DLSS, Intel XeSS,
-DirectML and ONNX Runtime files, which aren't stored in this repo because of their size. To build from source,
-put those files in `third_party/<name>/bin/` (see each folder's `VERSION.txt`).
+The ready-to-run build is on the [Releases](../../releases) page: one `ShaderLens.exe`, nothing else
+needed. To build from source, run `build.bat` (Visual Studio with the C++ workload).
 
 ## License
 

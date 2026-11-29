@@ -3,6 +3,7 @@
 #include "Screenshot.h"
 #include "Util.h"
 #include "WindowFinder.h"
+#include <avrt.h>
 #include <shellapi.h>
 
 namespace fs = std::filesystem;
@@ -23,24 +24,11 @@ int App::Run(HINSTANCE inst, std::vector<std::wstring> args, Config cfg) {
     if (!m_cfg.profilePath.empty()) m_profileTime = FileWriteTime(m_cfg.profilePath);
 
     if (!InitD3D() || !CreateMessageWindow()) return 1;
-
-    // NVIDIA Streamline (for builtin:dlss) has to start before the overlay swap chain exists.
-    // Without it, or without an RTX GPU, everything else works the same.
-    if (m_cfg.streamline) m_streamline.Init(ExeDir() / L"streamline", m_device.Get());
-    if (!m_overlay.Create(inst, m_device.Get(), m_cfg.excludeFromCapture, m_cfg.opacity,
-                          m_streamline.SwapChainFactory()))
-        return 1;
+    RaisePriority();
+    m_renderTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!m_renderTimer) m_renderTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     if (!m_chain.Init(m_device.Get())) return 1;
-    m_dlss.Init(m_device.Get(), &m_streamline);
-    m_chain.SetDlss(&m_dlss);
-    // Intel XeSS (for builtin:xess). Runs on any D3D12 GPU via its own private D3D12 device; if XeSS
-    // or D3D12 isn't available here, builtin:xess passes become a pass-through.
-    m_xess.Init(m_device.Get());
-    m_chain.SetXess(&m_xess);
-    m_ui.Init(m_device.Get());
-    m_boxEditTest = GetEnvironmentVariableW(L"SHADERLENS_TEST_BOXEDITOR", nullptr, 0) > 0;
     m_panelTest = GetEnvironmentVariableW(L"SHADERLENS_TEST_PANEL", nullptr, 0) > 0;
-    m_neural.Start(m_device.Get()); // loads ONNX Runtime + MI-GAN in the background
 
     if (m_cfg.tray) {
         m_tray.Create(m_msgWnd, WM_TRAY);
@@ -75,11 +63,14 @@ int App::Run(HINSTANCE inst, std::vector<std::wstring> args, Config cfg) {
     m_waitStart = GetTickCount64();
 
     while (m_running) {
-        HANDLE handles[1];
+        // Wake the moment any window delivers a frame: each is drawn as soon as it arrives.
+        HANDLE handles[kMaxWindows + 1];
         DWORD count = 0;
-        if (m_capture.Running()) handles[count++] = m_capture.FrameEvent();
+        for (auto& w : m_windows)
+            if (w->capture.Running()) handles[count++] = w->capture.FrameEvent();
+        if (m_renderTimer) handles[count++] = m_renderTimer; // a frame held back by the FPS cap
         // 16 ms while working; otherwise often enough for the hotkey poll to catch a quick tap.
-        DWORD timeout = (m_tracker.Hwnd() || m_panel.IsOpen()) ? 16 : (m_cfg.hotkeys ? 50 : 250);
+        DWORD timeout = (!m_windows.empty() || m_panel.IsOpen()) ? 16 : (m_cfg.hotkeys ? 50 : 250);
         MsgWaitForMultipleObjectsEx(count, handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 
         MSG msg;
@@ -91,17 +82,13 @@ int App::Run(HINSTANCE inst, std::vector<std::wstring> args, Config cfg) {
         if (m_running) PollHotkeys();
         if (m_running) Tick();
         if (m_running) RenderPanel();
-        if (m_running) PollBoxEditor();
-        if (m_boxEditTest && !m_boxEditTestDone && m_tracker.IsAlive() && GetTickCount64() - m_attachTime > 3000) {
-            m_boxEditTestDone = true;
-            StartBoxEditing();
-        }
-        if (m_panelTest && m_tracker.IsAlive() && !m_panel.IsOpen() && GetTickCount64() - m_attachTime > 2000) {
+        bool attached = !m_windows.empty();
+        if (m_panelTest && attached && !m_panel.IsOpen() && GetTickCount64() - m_attachTime > 2000) {
             m_panelTest = false;
             OpenPanel(false);
         }
         // SHADERLENS_TEST_SAVE=<name>: save to the profile, then as preset <name>, then quit (testing).
-        if (m_tracker.IsAlive() && GetTickCount64() - m_attachTime > 2000) {
+        if (attached && GetTickCount64() - m_attachTime > 2000) {
             static bool saveTestDone = false;
             wchar_t name[64];
             if (!saveTestDone && GetEnvironmentVariableW(L"SHADERLENS_TEST_SAVE", name, 64)) {
@@ -114,10 +101,9 @@ int App::Run(HINSTANCE inst, std::vector<std::wstring> args, Config cfg) {
 
         if (!m_cfg.panelSnapshot.empty()) {
             ULONGLONG elapsed = GetTickCount64() - m_waitStart;
-            ULONGLONG settle = m_ui.Active() ? 5000 : 1500; // let Remove UI measure its panels first
-            if (elapsed > settle && (m_frameCount > 0 || elapsed > settle + 2500)) {
-                if (m_uiSelected < 0 && !m_ui.Settings().boxes.empty()) m_uiSelected = 0;
-                bool ok = m_panel.Snapshot(m_inst, m_device.Get(), m_ctx.Get(), m_tracker.Hwnd(),
+            if (elapsed > 1500 && (m_frameCount > 0 || elapsed > 4000)) {
+                GameWindow* pw = PanelWindow();
+                bool ok = m_panel.Snapshot(m_inst, m_device.Get(), m_ctx.Get(), pw ? pw->hwnd : nullptr,
                                            [this] { DrawPanel(); }, fs::absolute(m_cfg.panelSnapshot).wstring());
                 m_exitCode = ok ? 0 : 1;
                 m_running = false;
@@ -127,19 +113,29 @@ int App::Run(HINSTANCE inst, std::vector<std::wstring> args, Config cfg) {
 
     ClosePanel(false);
     UnregisterHotkeys();
-    DetachTarget();
+    DetachAll();
     m_tray.Destroy();
     if (m_msgWnd) DestroyWindow(m_msgWnd);
-    // Streamline must shut down before the swap chain / device it wrapped go away, and after
-    // the resources it was handed are released.
-    m_overlay.Destroy();
-    m_dlss.Release();
-    m_xess.Release();
-    m_boxEditor.Close();
-    m_neural.Stop();
-    m_ui.Release();
-    m_streamline.Shutdown();
+    if (m_renderTimer) CloseHandle(m_renderTimer);
     return m_exitCode;
+}
+
+// The overlay is a few microseconds of work per frame, but it has to happen the moment a frame
+// arrives: a late wake-up is a missed frame (a stutter) or a frame of lag. So the render thread
+// gets scheduling priority over ordinary background work, and the GPU queues at most one frame.
+void App::RaisePriority() {
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    DWORD task = 0;
+    if (!AvSetMmThreadCharacteristicsW(L"Games", &task)) // MMCSS: the scheduler class games use
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    ComPtr<IDXGIDevice1> dxgi;
+    if (SUCCEEDED(m_device.As(&dxgi))) {
+        dxgi->SetMaximumFrameLatency(1);
+        // Run our tiny GPU work ahead of the game's when both are queued. Positive values need a
+        // privilege ordinary users usually lack; then the default (0) stays and nothing breaks.
+        HRESULT hr = dxgi->SetGPUThreadPriority(7);
+        Log(L"GPU priority: %s", SUCCEEDED(hr) ? L"raised" : L"normal (not permitted)");
+    }
 }
 
 bool App::InitD3D() {
@@ -197,11 +193,11 @@ void App::Tick() {
     ULONGLONG now = GetTickCount64();
     CheckHotReload();
 
-    if (!m_tracker.Hwnd()) {
+    if (m_windows.empty()) {
         if (now - m_lastSearch >= 500) {
             m_lastSearch = now;
             TryAttach();
-            if (!m_tracker.Hwnd() && !m_searchedOnce && !m_cfg.wait && !m_cfg.target.Empty()) {
+            if (m_windows.empty() && !m_searchedOnce && !m_cfg.wait && !m_cfg.target.Empty()) {
                 m_exitCode = 3;
                 m_running = false;
                 ConsoleAttach();
@@ -209,7 +205,7 @@ void App::Tick() {
             }
             m_searchedOnce = true;
         }
-        if (!m_tracker.Hwnd() && m_cfg.waitTimeoutSec > 0 && now - m_waitStart > (ULONGLONG)m_cfg.waitTimeoutSec * 1000) {
+        if (m_windows.empty() && m_cfg.waitTimeoutSec > 0 && now - m_waitStart > (ULONGLONG)m_cfg.waitTimeoutSec * 1000) {
             Log(L"Gave up waiting for target after %d s", m_cfg.waitTimeoutSec);
             m_exitCode = 3;
             m_running = false;
@@ -217,43 +213,72 @@ void App::Tick() {
         return;
     }
 
-    if (!m_tracker.IsAlive()) {
-        Log(L"Target window closed");
-        DetachTarget();
+    // A window that closed takes its overlay with it; the others carry on.
+    for (size_t i = m_windows.size(); i-- > 0;) {
+        if (m_windows[i]->tracker.IsAlive()) continue;
+        Log(L"Window closed: \"%s\"", m_windows[i]->title.c_str());
+        RemoveWindow(m_windows[i]->hwnd);
+    }
+    if (m_windows.empty()) {
         if (m_cfg.onExit == OnTargetExit::Quit) m_running = false;
         else if (m_autoMode) RestoreBaseConfig(); // go back to watching for any profiled game
         m_waitStart = now;
         return;
     }
-
-    bool newFrame = PullFrame();
-    bool dirty = m_tracker.ConsumeDirty();
-
-    ULONGLONG statEvery = now - m_attachTime < 60000 ? 10000 : 300000;
-    if (now - m_statStart >= statEvery) {
-        double secs = (double)(now - m_statStart) / 1000.0;
-        if (m_statStart && secs > 0)
-            Log(L"Rates: game %.0f fps, overlay %.0f fps%s", m_statCapture / secs, m_statRender / secs,
-                m_overlay.Visible() ? L"" : L" (overlay hidden)");
-        m_statCapture = m_statRender = 0;
-        m_statStart = now;
-    }
-    if (dirty || (newFrame && !m_overlay.Visible()) || now - m_lastPoll >= 100) {
-        m_lastPoll = now;
-        UpdateOverlay();
-        PlacePanel();
-    }
-
-    // The panel's Remove UI preview still needs the game image while the overlay is off.
-    if (!m_overlay.Visible() && m_panel.IsOpen() && newFrame && now - m_uiThumbTime >= 66) {
-        UINT w = 0, h = 0;
-        if (PrepareOriginal(w, h)) {
-            m_uiThumbTime = now;
-            m_ui.UpdateThumbnail(m_ctx.Get(), m_originalSrv.Get(), w, h, false);
+    // Another window of the same game or app (a second Roblox, a new browser window) joins in.
+    if (now - m_lastJoinScan >= 1000) {
+        m_lastJoinScan = now;
+        std::erase_if(m_excluded, [](HWND h) { return !IsWindow(h); });
+        LARGE_INTEGER t0, t1;
+        QueryPerformanceCounter(&t0);
+        JoinMatchingWindows();
+        QueryPerformanceCounter(&t1);
+        // It runs between frames on the render thread, so it must stay well under a frame.
+        static double slowest = 0;
+        double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / (double)m_qpcFreq.QuadPart;
+        if (ms > std::max(1.0, slowest * 1.5)) {
+            slowest = ms;
+            Log(L"Window scan took %.2f ms (including setting up any window that joined)", ms);
         }
     }
 
-    if (m_overlay.Visible() && (newFrame || m_needsRender)) {
+    LONGLONG timerWait = 0;
+    bool polled = false;
+    for (auto& w : m_windows) TickWindow(*w, now, timerWait, polled);
+    if (polled) PlacePanel();
+    if (timerWait > 0 && m_renderTimer) {
+        // Draw a held-back frame the moment the cap allows, not whenever the loop next wakes (that
+        // could be the next game frame, which would make this one a dropped frame).
+        LARGE_INTEGER due;
+        due.QuadPart = -std::max<LONGLONG>(1, timerWait * 10000000 / m_qpcFreq.QuadPart); // relative, 100 ns
+        SetWaitableTimer(m_renderTimer, &due, 0, nullptr, nullptr, FALSE);
+    }
+}
+
+void App::TickWindow(GameWindow& w, ULONGLONG now, LONGLONG& timerWait, bool& polled) {
+    // Capture only while there is something to draw: with preset None (or the effect off) the game
+    // runs exactly as without ShaderLens, with no capture cost at all.
+    bool want = EffectOn(w) && OverlayWanted();
+    if (want && !w.capture.Running() && now - w.captureRetry >= 2000) {
+        w.captureRetry = now;
+        if (w.capture.Start(m_device.Get(), w.hwnd, m_cfg.captureCursor)) w.captureRetry = 0;
+    } else if (!want && w.capture.Running()) {
+        w.capture.Stop();
+        w.haveFrame = false;
+        w.overlay.Hide();
+        Log(L"Capture paused for \"%s\": nothing to draw (preset None, or the effect is off)", w.title.c_str());
+    }
+
+    bool newFrame = PullFrame(w);
+    bool dirty = w.tracker.ConsumeDirty();
+    LogRates(w, now);
+    if (dirty || (newFrame && !w.overlay.Visible()) || now - w.lastPoll >= 100) {
+        w.lastPoll = now;
+        UpdateOverlay(w);
+        polled = true;
+    }
+
+    if (w.overlay.Visible() && (newFrame || w.needsRender)) {
         if (m_cfg.fpsCap > 0) {
             // QueryPerformanceCounter, not GetTickCount64: the tick clock only advances every
             // ~15.6 ms, which silently capped the overlay at 64 fps.
@@ -261,187 +286,273 @@ void App::Tick() {
             QueryPerformanceCounter(&q);
             LONGLONG minGap = m_qpcFreq.QuadPart / m_cfg.fpsCap;
             // 10% slack so a cap equal to the game's own rate doesn't drop frames to jitter.
-            if (q.QuadPart - m_lastRenderQpc < minGap * 9 / 10) {
-                m_needsRender = true; // draw it on a later tick
+            LONGLONG wait = minGap * 9 / 10 - (q.QuadPart - w.lastRenderQpc);
+            if (wait > 0) {
+                w.needsRender = true;
+                if (timerWait <= 0 || wait < timerWait) timerWait = wait;
                 return;
             }
         }
-        RenderFrame();
+        RenderFrame(w);
     }
+}
+
+void App::LogRates(GameWindow& w, ULONGLONG now) {
+    if (now < w.statStart) return; // attached after this tick began
+    ULONGLONG every = now - w.attachTime < 60000 ? 10000 : 300000;
+    if (now - w.statStart < every) return;
+    double secs = (double)(now - w.statStart) / 1000.0;
+    w.statReplaced += w.capture.TakeReplacedCount();
+    if (secs > 0) {
+        UINT n = std::max<UINT>(1, w.statRender);
+        std::wstring who = m_windows.size() > 1 ? L" [" + w.title.substr(0, 40) + L"]" : L"";
+        Log(L"Rates%s: game %.0f fps, overlay %.0f fps%s; %u frames replaced before drawing; "
+            L"wake-up %.2f ms avg (max %.1f), frame work %.2f ms avg (max %.1f)",
+            who.c_str(), (w.statCapture + w.statReplaced) / secs, w.statRender / secs,
+            w.overlay.Visible() ? L"" : L" (overlay hidden)", w.statReplaced,
+            w.statWakeMs / n, w.statWakeMax, w.statWorkMs / n, w.statWorkMax);
+    }
+    w.statCapture = w.statRender = w.statReplaced = 0;
+    w.statWakeMs = w.statWakeMax = w.statWorkMs = w.statWorkMax = 0;
+    w.statStart = now;
+}
+
+TargetSpec App::JoinSpec() const {
+    TargetSpec spec = m_cfg.target;
+    if (spec.Empty() && m_launchedPid) spec.pid = m_launchedPid;
+    return spec;
 }
 
 void App::TryAttach() {
     if (m_autoMode && m_cfg.target.Empty() && !m_launchedPid) {
-        TryAutoAttach();
+        if (TryAutoAttach()) JoinMatchingWindows();
         return;
     }
-    TargetSpec spec = m_cfg.target;
-    if (spec.Empty()) {
-        if (!m_launchedPid) return;
-        spec.pid = m_launchedPid;
-    }
-    if (HWND h = FindTargetWindow(spec)) AttachToWindow(h, false);
+    TargetSpec spec = JoinSpec();
+    if (spec.Empty()) return;
+    if (HWND h = FindTargetWindow(spec))
+        if (AddWindow(h, false)) JoinMatchingWindows();
 }
 
-void App::AttachToWindow(HWND hwnd, bool manual) {
-    DetachTarget();
+void App::JoinMatchingWindows() {
+    TargetSpec spec = JoinSpec();
+    if (spec.Empty() || spec.hwnd || m_windows.size() >= kMaxWindows) return; // a handle names one window
+    for (auto& info : EnumerateCandidateWindows()) {
+        if (m_windows.size() >= kMaxWindows) break;
+        if (WindowFor(info.hwnd) || !MatchesTarget(spec, info)) continue;
+        // Only main windows: not a dialog or popup belonging to another visible window (an
+        // invisible owner is just a framework's hidden helper), and not a small splash screen.
+        if (HWND owner = GetWindow(info.hwnd, GW_OWNER); owner && IsWindowVisible(owner)) continue;
+        RECT c{};
+        if (!GetClientRect(info.hwnd, &c) || c.right < 320 || c.bottom < 200) continue;
+        AddWindow(info.hwnd, false);
+    }
+}
+
+GameWindow* App::AddWindow(HWND hwnd, bool manual) {
+    if (!IsWindow(hwnd)) return nullptr;
+    if (GameWindow* w = WindowFor(hwnd)) {
+        if (manual) w->manual = true;
+        return w;
+    }
+    if (manual) std::erase(m_excluded, hwnd);
+    else if (std::find(m_excluded.begin(), m_excluded.end(), hwnd) != m_excluded.end()) return nullptr;
+    if (m_windows.size() >= kMaxWindows) {
+        Log(L"Already drawing over %zu windows; not adding another", m_windows.size());
+        return nullptr;
+    }
+
     WindowInfo info = DescribeWindow(hwnd);
-    if (!m_capture.Start(m_device.Get(), hwnd, m_cfg.captureCursor)) {
+    auto w = std::make_unique<GameWindow>();
+    w->hwnd = hwnd;
+    w->manual = manual;
+    w->title = info.title.empty() ? info.exe : info.title;
+    if (!w->overlay.Create(m_inst, m_device.Get(), m_cfg.excludeFromCapture, m_cfg.opacity)) return nullptr;
+    if (!w->capture.Start(m_device.Get(), hwnd, m_cfg.captureCursor)) {
         m_tray.Notify(L"Cannot capture window", info.title, true);
-        return;
+        return nullptr;
     }
-    m_tracker.Attach(hwnd);
-    m_manualTarget = manual;
-    m_attachTime = m_statStart = GetTickCount64();
-    m_statCapture = m_statRender = 0;
-    m_targetTitle = info.title.empty() ? info.exe : info.title;
-    Log(L"Attached to \"%s\" (%s, class %s, hwnd 0x%p)", info.title.c_str(), info.exe.c_str(),
-        info.className.c_str(), hwnd);
-    m_tray.Notify(L"Attached", m_targetTitle + L" (" + info.exe + L")");
+    w->tracker.Attach(hwnd);
+    w->attachTime = w->statStart = GetTickCount64();
+    bool first = m_windows.empty();
+    if (first) m_attachTime = w->attachTime;
+    Log(L"Attached to \"%s\" (%s, class %s, hwnd 0x%p)%s", info.title.c_str(), info.exe.c_str(),
+        info.className.c_str(), hwnd, first ? L"" : L", alongside the other windows");
+    if (first) m_tray.Notify(L"Attached", w->title + L" (" + info.exe + L")");
+    m_windows.push_back(std::move(w));
+    UpdateTooltip();
+    return m_windows.back().get();
+}
+
+void App::RemoveWindow(HWND hwnd) {
+    auto it = std::find_if(m_windows.begin(), m_windows.end(), [&](auto& w) { return w->hwnd == hwnd; });
+    if (it == m_windows.end()) return;
+    m_windows.erase(it); // stops its capture and hooks, and closes its overlay
+    if (m_panelGame == hwnd) m_panelGame = m_windows.empty() ? nullptr : m_windows.front()->hwnd;
+    if (m_shotGame == hwnd) m_shotGame = nullptr;
+    UpdateTooltip();
+    PlacePanel();
+}
+
+void App::DetachAll() {
+    m_windows.clear();
+    m_panelGame = m_shotGame = nullptr;
     UpdateTooltip();
 }
 
-void App::DetachTarget() {
-    m_capture.Stop();
-    m_tracker.Detach();
-    m_overlay.Hide();
-    m_haveFrame = false;
-    m_frameCopy.Reset();
-    m_manualTarget = false;
-    m_targetTitle.clear();
-    m_geo = {};
-    UpdateTooltip();
+GameWindow* App::WindowFor(HWND hwnd) const {
+    if (!hwnd) return nullptr;
+    for (auto& w : m_windows)
+        if (w->hwnd == hwnd) return w.get();
+    return nullptr;
 }
 
-void App::UpdateOverlay() {
+GameWindow* App::FocusedWindow() const {
+    HWND fg = GetForegroundWindow();
+    if (GameWindow* w = WindowFor(fg)) return w;
+    if (fg && m_panel.IsOpen() && fg == m_panel.Hwnd()) return PanelWindow();
+    return nullptr;
+}
+
+GameWindow* App::PanelWindow() const {
+    if (GameWindow* w = WindowFor(m_panelGame)) return w;
+    return m_windows.empty() ? nullptr : m_windows.front().get();
+}
+
+std::wstring App::AttachedSummary() const {
+    const GameWindow* main = PanelWindow();
+    if (!main) return {};
+    std::wstring s = main->title;
+    if (size_t more = m_windows.size() - 1)
+        s += L" + " + std::to_wstring(more) + (more == 1 ? L" more window" : L" more windows");
+    return s;
+}
+
+void App::UpdateOverlays() {
+    for (auto& w : m_windows) UpdateOverlay(*w);
+}
+
+void App::UpdateOverlay(GameWindow& w) {
     TargetGeometry g{};
-    HWND panel = m_panel.IsOpen() ? m_panel.Hwnd() : nullptr;
+    bool panelsGame = m_panel.IsOpen() && PanelWindow() == &w;
     // No preset ("None") means no overlay at all: the game is shown directly, with no added latency.
-    bool show = m_enabled && OverlayWanted() && m_haveFrame && m_tracker.ShouldShow(m_cfg.showWhen, panel) &&
-                m_tracker.GetGeometry(m_cfg.includeTitleBar, g);
-    if (!show) { m_overlay.Hide(); return; }
+    bool show = EffectOn(w) && OverlayWanted() && w.haveFrame &&
+                w.tracker.ShouldShow(m_cfg.showWhen, panelsGame ? m_panel.Hwnd() : nullptr) &&
+                w.tracker.GetGeometry(m_cfg.includeTitleBar, g);
+    if (!show) { w.overlay.Hide(); return; }
 
-    if (!EqualRect(&g.overlayRect, &m_geo.overlayRect) || !EqualRect(&g.cropInFrame, &m_geo.cropInFrame))
-        m_needsRender = true;
-    m_geo = g;
-    m_overlay.SetBounds(g.overlayRect);
+    if (!EqualRect(&g.overlayRect, &w.geo.overlayRect) || !EqualRect(&g.cropInFrame, &w.geo.cropInFrame))
+        w.needsRender = true;
+    w.geo = g;
+    w.overlay.SetBounds(g.overlayRect);
 
     bool topmost = m_cfg.showWhen != ShowWhen::Visible;
-    if (!m_overlay.Visible()) {
-        RenderFrame(); // draw before showing so there's never a stale/black flash
-        m_overlay.Show(m_tracker.Hwnd(), topmost);
-        PlacePanel(); // back on top of the overlay
-    } else if (!topmost && GetWindow(m_tracker.Hwnd(), GW_HWNDPREV) != m_overlay.Hwnd()) {
-        m_overlay.Show(m_tracker.Hwnd(), false); // keep z-order just above the game
-        PlacePanel();
+    if (!w.overlay.Visible()) {
+        RenderFrame(w); // draw before showing so there's never a stale/black flash
+        w.overlay.Show(w.hwnd, topmost);
+        if (panelsGame) PlacePanel(); // back on top of the overlay
+    } else if (!topmost && GetWindow(w.hwnd, GW_HWNDPREV) != w.overlay.Hwnd()) {
+        w.overlay.Show(w.hwnd, false); // keep z-order just above the game
+        if (panelsGame) PlacePanel();
     }
 }
 
-bool App::PullFrame() {
-    return m_capture.ConsumeLatest([&](ID3D11Texture2D* tex, SIZE content) {
+bool App::PullFrame(GameWindow& w) {
+    return w.capture.ConsumeLatest([&](ID3D11Texture2D* tex, SIZE content) {
+        // Copy just the window's client area straight out of the capture surface: one copy per frame.
         D3D11_TEXTURE2D_DESC d;
         tex->GetDesc(&d);
-        D3D11_TEXTURE2D_DESC cur{};
-        if (m_frameCopy) m_frameCopy->GetDesc(&cur);
-        if (!m_frameCopy || cur.Width != d.Width || cur.Height != d.Height) {
-            D3D11_TEXTURE2D_DESC nd = d;
-            nd.Usage = D3D11_USAGE_DEFAULT;
-            nd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            nd.CPUAccessFlags = 0;
-            nd.MiscFlags = 0;
-            m_frameCopy.Reset();
-            m_device->CreateTexture2D(&nd, nullptr, &m_frameCopy);
+        LONG fw = std::min<LONG>(content.cx, (LONG)d.Width), fh = std::min<LONG>(content.cy, (LONG)d.Height);
+        if (IsRectEmpty(&w.geo.cropInFrame)) w.tracker.GetGeometry(m_cfg.includeTitleBar, w.geo);
+        RECT c = w.geo.cropInFrame;
+        c.left = std::clamp<LONG>(c.left, 0, fw);
+        c.top = std::clamp<LONG>(c.top, 0, fh);
+        c.right = std::clamp<LONG>(c.right, c.left, fw);
+        c.bottom = std::clamp<LONG>(c.bottom, c.top, fh);
+        UINT cw = (UINT)(c.right - c.left), ch = (UINT)(c.bottom - c.top);
+        if (!cw || !ch) return;
+
+        if (!w.original || w.origW != cw || w.origH != ch) {
+            w.originalSrv.Reset();
+            w.original.Reset();
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = cw;
+            td.Height = ch;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(m_device->CreateTexture2D(&td, nullptr, &w.original))) return;
+            m_device->CreateShaderResourceView(w.original.Get(), nullptr, &w.originalSrv);
+            w.origW = cw;
+            w.origH = ch;
         }
-        m_ctx->CopyResource(m_frameCopy.Get(), tex);
-        m_frameW = (UINT)std::min<LONG>(content.cx, (LONG)d.Width);
-        m_frameH = (UINT)std::min<LONG>(content.cy, (LONG)d.Height);
-        m_haveFrame = true;
-        ++m_captureCount;
-        ++m_statCapture;
-        ++m_captureSeq;
+        D3D11_BOX box{(UINT)c.left, (UINT)c.top, 0, (UINT)c.right, (UINT)c.bottom, 1};
+        m_ctx->CopySubresourceRegion(w.original.Get(), 0, 0, 0, 0, tex, 0, &box);
+        w.haveFrame = true;
+        if (PanelWindow() == &w) ++m_captureCount;
+        ++w.statCapture;
+        LARGE_INTEGER q;
+        QueryPerformanceCounter(&q);
+        w.pullQpc = q.QuadPart;
+        w.arrivalQpc = w.capture.LastArrivalQpc();
     });
 }
 
-bool App::PrepareOriginal(UINT& w, UINT& h) {
-    if (!m_haveFrame || !m_frameCopy) return false;
-    TargetGeometry g = m_geo;
-    if (IsRectEmpty(&g.cropInFrame) && !m_tracker.GetGeometry(m_cfg.includeTitleBar, g)) return false;
-    RECT c = g.cropInFrame;
-    c.left = std::clamp<LONG>(c.left, 0, (LONG)m_frameW);
-    c.top = std::clamp<LONG>(c.top, 0, (LONG)m_frameH);
-    c.right = std::clamp<LONG>(c.right, c.left, (LONG)m_frameW);
-    c.bottom = std::clamp<LONG>(c.bottom, c.top, (LONG)m_frameH);
-    w = (UINT)(c.right - c.left);
-    h = (UINT)(c.bottom - c.top);
-    if (!w || !h) return false;
-
-    if (!m_original || m_origW != w || m_origH != h) {
-        m_originalSrv.Reset();
-        m_original.Reset();
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = w;
-        td.Height = h;
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.SampleDesc.Count = 1;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_original))) return false;
-        m_device->CreateShaderResourceView(m_original.Get(), nullptr, &m_originalSrv);
-        m_origW = w;
-        m_origH = h;
-    }
-    D3D11_BOX box{(UINT)c.left, (UINT)c.top, 0, (UINT)c.right, (UINT)c.bottom, 1};
-    m_ctx->CopySubresourceRegion(m_original.Get(), 0, 0, 0, 0, m_frameCopy.Get(), 0, &box);
-    return true;
-}
-
-void App::RenderFrame() {
-    if (!m_overlay.BackBuffer()) return;
-    UINT w = 0, h = 0;
-    if (!PrepareOriginal(w, h)) return;
+void App::RenderFrame(GameWindow& w) {
+    if (!w.overlay.BackBuffer() || !w.haveFrame || !w.originalSrv) return;
 
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     float time = (float)((double)(now.QuadPart - m_qpcStart.QuadPart) / (double)m_qpcFreq.QuadPart);
 
     // Only pay for GPU timing while someone is looking at the number.
-    bool timing = m_panel.IsOpen();
-    if (timing) m_gpuTimer.Begin(m_device.Get(), m_ctx.Get());
-    // Remove UI runs first, so every preset (and DLSS/XeSS) sees the cleaned image.
-    m_ui.SetNeuralFill(m_neural.Output());
-    ID3D11ShaderResourceView* src = m_ui.Process(m_ctx.Get(), m_originalSrv.Get(), w, h, m_captureSeq);
-    if (m_boxEditor.IsOpen()) src = m_originalSrv.Get(); // show the real UI while boxes are being drawn
-    m_neural.Update(m_ctx.Get(), m_ui, m_captureSeq);
-    if ((m_panel.IsOpen() || !m_cfg.panelSnapshot.empty()) && GetTickCount64() - m_uiThumbTime >= 66) {
-        m_uiThumbTime = GetTickCount64();
-        m_ui.UpdateThumbnail(m_ctx.Get(), m_originalSrv.Get(), w, h, m_uiThumbResult);
-    }
-    m_chain.Render(m_ctx.Get(), src, w, h, m_overlay.BackBuffer(),
-                   m_overlay.Width(), m_overlay.Height(), m_frameCount++, time, m_captureSeq);
-    if (timing) m_gpuTimer.End(m_ctx.Get());
-    if (m_compare)
-        m_chain.DrawOriginalSplit(m_ctx.Get(), m_originalSrv.Get(), w, h, m_overlay.BackBuffer(),
-                                  m_overlay.Width(), m_overlay.Height(), m_compareSplit);
-    ++m_renderCount;
-    ++m_statRender;
+    bool panelsGame = m_panel.IsOpen() && PanelWindow() == &w;
+    if (panelsGame) m_gpuTimer.Begin(m_device.Get(), m_ctx.Get());
+    m_chain.Render(m_ctx.Get(), w.images, w.originalSrv.Get(), w.origW, w.origH, w.overlay.BackBuffer(),
+                   w.overlay.Width(), w.overlay.Height(), w.frames++, time);
+    if (panelsGame) m_gpuTimer.End(m_ctx.Get());
+    if (m_compare && panelsGame)
+        m_chain.DrawOriginalSplit(m_ctx.Get(), w.originalSrv.Get(), w.origW, w.origH, w.overlay.BackBuffer(),
+                                  w.overlay.Width(), w.overlay.Height(), m_compareSplit);
+    if (panelsGame) ++m_renderCount;
+    ++w.statRender;
+    ++m_frameCount;
 
     // Grab the back buffer before Present (flip-discard leaves it undefined afterwards).
     // Skip the first few frames so capture has settled.
-    // SHADERLENS_DUMP_AFTER=<ms> delays --dump-frame (testing: let Remove UI measure first).
+    // SHADERLENS_DUMP_AFTER=<ms> delays --dump-frame (testing).
     static const ULONGLONG dumpAfter = [] {
         wchar_t v[32];
         return GetEnvironmentVariableW(L"SHADERLENS_DUMP_AFTER", v, 32) ? (ULONGLONG)_wtoi64(v) : 0ull;
     }();
-    if (!m_pendingShot.empty() && m_frameCount > 5 && GetTickCount64() - m_attachTime >= dumpAfter) {
-        bool ok = SaveTexturePng(m_device.Get(), m_ctx.Get(), m_overlay.BackBufferTexture().Get(), m_pendingShot);
+    bool shotHere = !m_pendingShot.empty() && (!m_shotGame || m_shotGame == w.hwnd);
+    if (shotHere && w.frames > 5 && GetTickCount64() - w.attachTime >= dumpAfter) {
+        bool ok = SaveTexturePng(m_device.Get(), m_ctx.Get(), w.overlay.BackBufferTexture().Get(), m_pendingShot);
         if (m_pendingShot != m_cfg.dumpFrame)
             m_tray.Notify(ok ? L"Screenshot saved" : L"Screenshot failed", fs::path(m_pendingShot).filename().wstring(), !ok);
         m_pendingShot.clear();
+        m_shotGame = nullptr;
+        shotHere = false;
     }
-    m_overlay.Present(m_cfg.vsync);
-    m_needsRender = !m_pendingShot.empty(); // keep drawing until a pending screenshot is taken
-    m_lastRenderQpc = now.QuadPart;
+    w.overlay.Present(m_cfg.vsync);
+    w.needsRender = shotHere; // keep drawing until a pending screenshot is taken
+    w.lastRenderQpc = now.QuadPart;
+
+    // Stats for the log: how late we picked the frame up, and how long it took to get it on screen.
+    if (w.pullQpc) {
+        LARGE_INTEGER done;
+        QueryPerformanceCounter(&done);
+        double toMs = 1000.0 / (double)m_qpcFreq.QuadPart;
+        double wake = w.arrivalQpc && w.arrivalQpc <= w.pullQpc ? (w.pullQpc - w.arrivalQpc) * toMs : 0;
+        double work = (done.QuadPart - w.pullQpc) * toMs;
+        w.statWakeMs += wake;
+        w.statWakeMax = std::max(w.statWakeMax, wake);
+        w.statWorkMs += work;
+        w.statWorkMax = std::max(w.statWorkMax, work);
+        w.pullQpc = 0;
+    }
 }
 
 void App::CheckHotReload() {

@@ -36,7 +36,13 @@ bool WindowCapture::Start(ID3D11Device* device, HWND target, bool captureCursor)
 
         m_frameEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         HANDLE ev = m_frameEvent;
-        m_frameToken = m_pool.FrameArrived([ev](auto&&, auto&&) { SetEvent(ev); });
+        std::atomic<long long>* arrived = &m_arrivedQpc;
+        m_frameToken = m_pool.FrameArrived([ev, arrived](auto&&, auto&&) {
+            LARGE_INTEGER q;
+            QueryPerformanceCounter(&q);
+            arrived->store(q.QuadPart, std::memory_order_relaxed);
+            SetEvent(ev);
+        });
 
         m_session = m_pool.CreateCaptureSession(m_item);
         try { m_session.IsCursorCaptureEnabled(captureCursor); } catch (...) {}
@@ -81,7 +87,10 @@ bool WindowCapture::ConsumeLatest(const std::function<void(ID3D11Texture2D*, SIZ
     try {
         Direct3D11CaptureFrame frame{nullptr};
         while (auto next = m_pool.TryGetNextFrame()) {
-            if (frame) frame.Close();
+            if (frame) {
+                frame.Close();
+                ++m_replaced;
+            }
             frame = next;
         }
         if (!frame) return false;

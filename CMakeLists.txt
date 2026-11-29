@@ -36,48 +36,16 @@ add_executable(ShaderLens WIN32
     src/ShaderChain.cpp
     src/Tray.cpp
     src/Screenshot.cpp
-    src/Streamline.cpp
-    src/DlssPass.cpp
-    src/XessBridge.cpp
-    src/XessPass.cpp
-    src/UiRemover.cpp
-    src/NeuralFill.cpp
-    src/UiBoxEditor.cpp
     src/DataDir.cpp
 )
 
-# ONNX Runtime 1.24.4 (DirectML build, MIT) for the Remove UI "AI fill". Delay-loaded, so ShaderLens
-# still starts if onnxruntime.dll is missing; Windows' own older copy in System32 is never used.
-target_include_directories(ShaderLens PRIVATE ${CMAKE_SOURCE_DIR}/third_party/onnxruntime/include)
-target_link_libraries(ShaderLens PRIVATE ${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib delayimp)
-target_link_options(ShaderLens PRIVATE /DELAYLOAD:onnxruntime.dll)
-add_custom_command(TARGET ShaderLens POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${CMAKE_SOURCE_DIR}/third_party/onnxruntime/bin/onnxruntime.dll
-            ${CMAKE_SOURCE_DIR}/third_party/onnxruntime/bin/onnxruntime_providers_shared.dll
-            ${CMAKE_SOURCE_DIR}/third_party/directml/bin/DirectML.dll
-            $<TARGET_FILE_DIR:ShaderLens>
-    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:ShaderLens>/models
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${CMAKE_SOURCE_DIR}/third_party/migan/migan_pipeline_v2.onnx $<TARGET_FILE_DIR:ShaderLens>/models/)
-
-# NVIDIA Streamline SDK 2.14.16 headers (MIT). The DLLs are loaded at runtime, not linked.
-target_include_directories(ShaderLens PRIVATE ${CMAKE_SOURCE_DIR}/third_party/streamline/include)
-
-# Intel XeSS SDK 3.0.2 (Intel Simplified Software License). We use the cross-vendor D3D12 backend
-# (libxess.dll) via a D3D11<->D3D12 bridge, so it runs on any D3D12 GPU, not just Intel Arc.
-target_include_directories(ShaderLens PRIVATE ${CMAKE_SOURCE_DIR}/third_party/xess/include)
-
 target_compile_definitions(ShaderLens PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(ShaderLens PRIVATE /W4 /permissive- /EHsc /utf-8 /bigobj /wd4100)
-target_link_libraries(ShaderLens PRIVATE imgui d3d11 d3d12 dxgi d3dcompiler dwmapi windowsapp shell32 user32 shlwapi
-                      windowscodecs ole32 wintrust crypt32
-                      ${CMAKE_SOURCE_DIR}/third_party/xess/lib/libxess.lib)
-# Delay-loaded too, so ShaderLens.exe also runs on its own (XeSS then reports itself unavailable).
-target_link_options(ShaderLens PRIVATE /DELAYLOAD:libxess.dll)
+target_link_libraries(ShaderLens PRIVATE imgui d3d11 dxgi d3dcompiler dwmapi windowsapp shell32 user32 shlwapi
+                      windowscodecs ole32 avrt)
 
 # The shaders, presets, effects, profiles and settings.ini are also built into the exe, so the exe
-# alone is a complete app: with no shaders\ folder next to it, it unpacks them to
+# alone is the complete app: with no shaders\ folder next to it, it unpacks them to
 # %LOCALAPPDATA%\ShaderLens on start (see DataDir.cpp).
 file(GLOB_RECURSE EMBED_FILES CONFIGURE_DEPENDS RELATIVE ${CMAKE_SOURCE_DIR}
      shaders/*.hlsl shaders/*.hlsli presets/*.preset effects/*.preset profiles/*.ini)
@@ -102,15 +70,6 @@ target_sources(ShaderLens PRIVATE ${CMAKE_BINARY_DIR}/embedded.rc)
 set_source_files_properties(${CMAKE_BINARY_DIR}/embedded.rc PROPERTIES
     OBJECT_DEPENDS "${EMBED_DEPS};${CMAKE_BINARY_DIR}/embedded_index.txt")
 
-# NVIDIA's signed Streamline + DLSS runtime goes in <exe>\streamline.
-add_custom_command(TARGET ShaderLens POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-            ${CMAKE_SOURCE_DIR}/third_party/streamline/bin $<TARGET_FILE_DIR:ShaderLens>/streamline)
-
-# Intel XeSS runtime: libxess.dll is linked (import library) so it must sit next to the exe.
-add_custom_command(TARGET ShaderLens POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${CMAKE_SOURCE_DIR}/third_party/xess/bin/libxess.dll $<TARGET_FILE_DIR:ShaderLens>/libxess.dll)
 
 # Ship shaders, presets, effects and profiles next to the exe so they can be edited live.
 foreach(dir shaders presets effects profiles)

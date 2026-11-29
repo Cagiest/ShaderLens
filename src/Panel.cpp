@@ -390,7 +390,8 @@ void Panel::Frame(const std::function<void()>& draw) {
     GetClientRect(m_hwnd, &c);
     if (c.right > 0 && c.bottom > 0) Resize((UINT)c.right, (UINT)c.bottom); // after a drag-resize
     DrawImGuiFrame(m_ctx.Get(), m_rtv.Get(), draw);
-    m_swap->Present(1, 0);
+    // Not Present(1): waiting for vblank here would stall the overlay, which shares this thread.
+    m_swap->Present(0, 0);
 }
 
 bool Panel::Snapshot(HINSTANCE inst, ID3D11Device* device, ID3D11DeviceContext* ctx, HWND dpiSource,

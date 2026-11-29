@@ -1,3 +1,0 @@
-﻿Streamline SDK v2.14.16 (https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16)
-Only the headers and the DLSS super-resolution runtime are vendored. Streamline is MIT (LICENSE.txt);
-nvngx_dlss.dll is covered by bin\nvngx_dlss.license.txt.

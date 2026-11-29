@@ -245,8 +245,6 @@ bool ShaderChain::Load(const fs::path& presetPath, const std::vector<fs::path>& 
     m_params = std::move(params);
     m_presetPath = presetPath;
     m_effects = effects;
-    if (m_dlss && UsesDlss()) m_dlss->Reset(); // new chain: don't blend with old history
-    if (m_xess && UsesXess()) m_xess->Reset();
     m_watched.clear();
     for (auto& p : watched) m_watched.emplace_back(p, FileWriteTime(p));
     std::wstring names;
@@ -277,51 +275,9 @@ bool ShaderChain::LoadStage(const fs::path& presetPath, int stage, std::vector<P
         auto shader = get(L"shader" + n);
         if (!shader) { err = L"preset is missing shader" + n; return false; }
 
-        if (ToLower(Trim(*shader)) == L"builtin:dlss") {
-            // NVIDIA DLSS (DLAA) on the image so far. Output is the same size as its input.
-            d.builtin = "dlss";
-            if (auto v = get(L"dlss_preset" + n)) {
-                std::wstring p = ToLower(Trim(*v));
-                d.dlss.preset = p == L"j" ? 10 : p == L"l" ? 12 : p == L"m" ? 13 : 11;
-            }
-            if (auto v = get(L"dlss_neural_rendering" + n)) d.dlss.neuralRendering = ParseBool(*v);
-            // Motion-estimation controls, shown as sliders in the panel like shader parameters.
-            ShaderParam still{"DLSS_STILL_BIAS", L"Motion: favour still pixels (HUD/UI)", 0.2f, 0.0f, 0.6f, 0.05f, 0.2f};
-            ShaderParam smooth{"DLSS_SMOOTHNESS", L"Motion: smoothness", 0.002f, 0.0f, 0.02f, 0.001f, 0.002f};
-            for (ShaderParam* p : {&still, &smooth}) {
-                int idx = -1;
-                for (size_t k = 0; k < params.size(); ++k)
-                    if (params[k].name == p->name) idx = (int)k;
-                if (idx < 0) { idx = (int)params.size(); params.push_back(*p); }
-                passes[i].paramIndex.push_back(idx);
-            }
-            continue;
-        }
-
-        if (ToLower(Trim(*shader)) == L"builtin:xess") {
-            // Intel XeSS on the image so far. Output is the same size as its input; the quality
-            // setting only changes the resolution XeSS reconstructs from internally.
-            d.builtin = "xess";
-            if (auto v = get(L"xess_quality" + n)) {
-                std::wstring q = ToLower(Trim(*v));
-                d.xess.quality = q == L"ultra_performance" ? 100
-                               : q == L"performance"       ? 101
-                               : q == L"balanced"          ? 102
-                               : q == L"quality"           ? 103
-                               : q == L"ultra_quality"     ? 104
-                               : q == L"ultra_quality_plus" ? 105
-                                                            : 106; // "aa" / "native" / default
-            }
-            ShaderParam still{"XESS_STILL_BIAS", L"Motion: favour still pixels (HUD/UI)", 0.2f, 0.0f, 0.6f, 0.05f, 0.2f};
-            ShaderParam smooth{"XESS_SMOOTHNESS", L"Motion: smoothness", 0.002f, 0.0f, 0.02f, 0.001f, 0.002f};
-            for (ShaderParam* p : {&still, &smooth}) {
-                int idx = -1;
-                for (size_t k = 0; k < params.size(); ++k)
-                    if (params[k].name == p->name) idx = (int)k;
-                if (idx < 0) { idx = (int)params.size(); params.push_back(*p); }
-                passes[i].paramIndex.push_back(idx);
-            }
-            continue;
+        if (ToLower(Trim(*shader)).rfind(L"builtin:", 0) == 0) {
+            err = L"shader" + n + L" = " + *shader + L": built-in steps (DLSS, XeSS) were removed from ShaderLens";
+            return false;
         }
         d.shader = (base / *shader).lexically_normal();
 
@@ -415,25 +371,24 @@ void ShaderChain::AcknowledgeChanges() {
     for (auto& [path, time] : m_watched) time = FileWriteTime(path);
 }
 
-void ShaderChain::EnsureTarget(Pass& pass, UINT w, UINT h) {
-    if (pass.tex && pass.w == w && pass.h == h) return;
-    pass.srv.Reset();
-    pass.rtv.Reset();
-    pass.tex.Reset();
+void ShaderChain::EnsureTarget(Targets::Image& img, DXGI_FORMAT format, UINT w, UINT h) {
+    if (img.tex && img.w == w && img.h == h && img.format == format) return;
+    img = {};
     D3D11_TEXTURE2D_DESC td{};
     td.Width = w;
     td.Height = h;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = pass.desc.format;
+    td.Format = format;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    m_device->CreateTexture2D(&td, nullptr, &pass.tex);
-    m_device->CreateRenderTargetView(pass.tex.Get(), nullptr, &pass.rtv);
-    m_device->CreateShaderResourceView(pass.tex.Get(), nullptr, &pass.srv);
-    pass.w = w;
-    pass.h = h;
+    if (FAILED(m_device->CreateTexture2D(&td, nullptr, &img.tex))) return;
+    m_device->CreateRenderTargetView(img.tex.Get(), nullptr, &img.rtv);
+    m_device->CreateShaderResourceView(img.tex.Get(), nullptr, &img.srv);
+    img.w = w;
+    img.h = h;
+    img.format = format;
 }
 
 void ShaderChain::DrawPass(ID3D11DeviceContext* ctx, ID3D11PixelShader* ps, ID3D11Buffer* paramCB,
@@ -443,7 +398,7 @@ void ShaderChain::DrawPass(ID3D11DeviceContext* ctx, ID3D11PixelShader* ps, ID3D
                            bool linear, UINT frameCount, float time, UINT passIndex) {
     ID3D11ShaderResourceView* nullSrv[2] = {};
     ctx->PSSetShaderResources(0, 2, nullSrv);
-    // Set every time: a DLSS step in between clears the device context.
+    // Set every time: the settings panel draws with the same device context between frames.
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->IASetInputLayout(nullptr);
     ctx->VSSetShader(m_vs.Get(), nullptr, 0);
@@ -477,9 +432,10 @@ void ShaderChain::DrawPass(ID3D11DeviceContext* ctx, ID3D11PixelShader* ps, ID3D
     ctx->PSSetShaderResources(0, 2, nullSrv);
 }
 
-void ShaderChain::Render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* original, UINT origW, UINT origH,
-                         ID3D11RenderTargetView* output, UINT outW, UINT outH, UINT frameCount, float time,
-                         unsigned long long inputSeq) {
+void ShaderChain::Render(ID3D11DeviceContext* ctx, Targets& targets, ID3D11ShaderResourceView* original,
+                         UINT origW, UINT origH, ID3D11RenderTargetView* output, UINT outW, UINT outH,
+                         UINT frameCount, float time) {
+    if (targets.images.size() != m_passes.size()) targets.images.resize(m_passes.size());
     ID3D11ShaderResourceView* src = original;
     UINT srcW = origW, srcH = origH;
     bool wroteOutput = false;
@@ -496,28 +452,6 @@ void ShaderChain::Render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* ori
             stageIn = src;
             stageW = srcW;
             stageH = srcH;
-        }
-
-        if (p.desc.builtin == "dlss") {
-            DlssSettings s = p.desc.dlss;
-            if (p.paramIndex.size() >= 2) {
-                s.stillBias = m_params[p.paramIndex[0]].value;
-                s.smoothness = m_params[p.paramIndex[1]].value;
-            }
-            // Same size in and out; if DLSS can't run, the image passes through unchanged.
-            if (m_dlss) src = m_dlss->Evaluate(ctx, src, srcW, srcH, inputSeq, s);
-            continue;
-        }
-
-        if (p.desc.builtin == "xess") {
-            XessSettings s = p.desc.xess;
-            if (p.paramIndex.size() >= 2) {
-                s.stillBias = m_params[p.paramIndex[0]].value;
-                s.smoothness = m_params[p.paramIndex[1]].value;
-            }
-            // Same size in and out; if XeSS can't run, the image passes through unchanged.
-            if (m_xess) src = m_xess->Evaluate(ctx, src, srcW, srcH, inputSeq, s);
-            continue;
         }
 
         PassDesc d = p.desc;
@@ -539,15 +473,17 @@ void ShaderChain::Render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* ori
         }
 
         ID3D11RenderTargetView* rtv = output;
+        Targets::Image& img = targets.images[i];
         if (!direct) {
-            EnsureTarget(p, w, h);
-            rtv = p.rtv.Get();
+            EnsureTarget(img, d.format, w, h);
+            if (!img.rtv) return; // out of video memory: skip this frame
+            rtv = img.rtv.Get();
         }
         DrawPass(ctx, p.ps.Get(), p.paramCB.Get(), src, srcW, srcH, stageIn, stageW, stageH,
                  rtv, w, h, outW, outH, d.filterLinear, frameCount, time, (UINT)i);
 
         if (direct) { wroteOutput = true; break; }
-        src = p.srv.Get();
+        src = img.srv.Get();
         srcW = w;
         srcH = h;
     }

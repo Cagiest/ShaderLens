@@ -23,8 +23,7 @@ void Overlay::Destroy() {
     m_visible = false;
 }
 
-bool Overlay::Create(HINSTANCE inst, ID3D11Device* device, bool excludeFromCapture, int opacityPercent,
-                     IDXGIFactory2* swapChainFactory) {
+bool Overlay::Create(HINSTANCE inst, ID3D11Device* device, bool excludeFromCapture, int opacityPercent) {
     m_device = device;
 
     WNDCLASSEXW wc{sizeof(wc)};
@@ -52,13 +51,6 @@ bool Overlay::Create(HINSTANCE inst, ID3D11Device* device, bool excludeFromCaptu
     dxgiDevice->GetAdapter(&adapter);
     adapter->GetParent(IID_PPV_ARGS(&factory));
 
-    ComPtr<IDXGIFactory5> factory5;
-    if (SUCCEEDED(factory.As(&factory5))) {
-        BOOL allow = FALSE;
-        if (SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof(allow))))
-            m_tearing = allow != FALSE;
-    }
-
     DXGI_SWAP_CHAIN_DESC1 sd{};
     sd.Width = 64;
     sd.Height = 64;
@@ -68,9 +60,7 @@ bool Overlay::Create(HINSTANCE inst, ID3D11Device* device, bool excludeFromCaptu
     sd.BufferCount = 2;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    sd.Flags = m_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
-    IDXGIFactory2* swapFactory = swapChainFactory ? swapChainFactory : factory.Get();
-    HRESULT hr = swapFactory->CreateSwapChainForHwnd(device, m_hwnd, &sd, nullptr, nullptr, &m_swap);
+    HRESULT hr = factory->CreateSwapChainForHwnd(device, m_hwnd, &sd, nullptr, nullptr, &m_swap);
     if (FAILED(hr)) { Log(L"CreateSwapChainForHwnd failed: 0x%08X", (unsigned)hr); return false; }
     factory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
     m_width = m_height = 64;
@@ -99,8 +89,7 @@ bool Overlay::SetBounds(const RECT& r) {
         m_device->GetImmediateContext(&ctx);
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
         ctx->Flush();
-        HRESULT hr = m_swap->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN,
-                                           m_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+        HRESULT hr = m_swap->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0);
         if (FAILED(hr)) Log(L"ResizeBuffers failed: 0x%08X", (unsigned)hr);
         m_width = w;
         m_height = h;
@@ -135,8 +124,7 @@ void Overlay::Hide() {
 }
 
 void Overlay::Present(bool vsync) {
-    HRESULT hr = vsync ? m_swap->Present(1, 0)
-                       : m_swap->Present(0, m_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    HRESULT hr = m_swap->Present(vsync ? 1 : 0, 0);
     if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) Log(L"Present failed: 0x%08X", (unsigned)hr);
 }
 

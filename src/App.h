@@ -4,21 +4,50 @@
 #include "GpuTimer.h"
 #include "Overlay.h"
 #include "Panel.h"
-#include "DlssPass.h"
-#include "XessPass.h"
-#include "Streamline.h"
 #include "ShaderChain.h"
 #include "TargetTracker.h"
 #include "Tray.h"
-#include "UiRemover.h"
-#include "NeuralFill.h"
-#include "UiBoxEditor.h"
 #include "WindowFinder.h"
+#include <algorithm>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace lens {
+
+// One window ShaderLens draws over: its capture, its glass layer (the overlay) and the images the
+// shaders work on. Every window that matches the target (e.g. each open Roblox) gets one; they all
+// share the settings and the compiled shader chain.
+struct GameWindow {
+    HWND hwnd = nullptr;
+    std::wstring title;  // for the log, the tray and the panel
+    bool manual = false; // picked by hand, not matched by the target or profile
+    bool off = false;    // effect switched off for just this window (toggle hotkey while it's focused)
+
+    WindowCapture capture;
+    TargetTracker tracker;
+    Overlay overlay;
+    ShaderChain::Targets images; // the chain's in-between images, sized for this window
+
+    // The client area from the newest captured frame: the shaders' input.
+    ComPtr<ID3D11Texture2D> original;
+    ComPtr<ID3D11ShaderResourceView> originalSrv;
+    UINT origW = 0, origH = 0;
+    bool haveFrame = false;
+    bool needsRender = false;
+    TargetGeometry geo{};
+    UINT frames = 0;
+    LONGLONG lastRenderQpc = 0;
+    ULONGLONG captureRetry = 0; // last failed capture start (retried every 2 s)
+    ULONGLONG lastPoll = 0, attachTime = 0;
+
+    // Frame-rate lines in the log: every 10 s for the first minute after attaching, then every 5 min.
+    UINT statCapture = 0, statRender = 0, statReplaced = 0;
+    double statWakeMs = 0, statWakeMax = 0, statWorkMs = 0, statWorkMax = 0; // sums and maxima
+    LONGLONG pullQpc = 0, arrivalQpc = 0; // when the frame being drawn arrived / was picked up
+    ULONGLONG statStart = 0;
+};
 
 class App {
 public:
@@ -30,16 +59,29 @@ private:
     bool CreateMessageWindow();
     void Tick();
     void TryAttach();
-    void AttachToWindow(HWND hwnd, bool manual);
-    void DetachTarget();
-    void UpdateOverlay();
-    bool PullFrame();
-    bool PrepareOriginal(UINT& w, UINT& h); // crops the latest frame into m_original
-    void RenderFrame();
-    void ApplyUiRemoveSetting();          // reads [ui_remove] from the profile (or settings.ini)
-    bool OverlayWanted() const { return m_chain.PassCount() > 0 || m_ui.Active() || m_boxEditor.IsOpen(); }
-    void StartBoxEditing();               // full-size Remove UI box editor over the game
-    void PollBoxEditor();
+    GameWindow* AddWindow(HWND hwnd, bool manual); // starts drawing over one more window
+    void RemoveWindow(HWND hwnd);
+    void DetachAll();
+    void JoinMatchingWindows();           // adds the target's other windows (a second Roblox, ...)
+    TargetSpec JoinSpec() const;          // what other windows must match to join; empty = none
+    GameWindow* WindowFor(HWND hwnd) const;
+    GameWindow* FocusedWindow() const;    // the attached window you're using (or the panel's), if any
+    GameWindow* PanelWindow() const;      // the window the settings panel belongs to
+    void TickWindow(GameWindow& w, ULONGLONG now, LONGLONG& timerWait, bool& polled);
+    void LogRates(GameWindow& w, ULONGLONG now);
+    void UpdateOverlay(GameWindow& w);
+    void UpdateOverlays();
+    bool PullFrame(GameWindow& w);        // copies the window's client area of the newest frame into w.original
+    void RenderFrame(GameWindow& w);
+    void RequestRender() { for (auto& w : m_windows) w->needsRender = true; }
+    void HideOverlays() { for (auto& w : m_windows) w->overlay.Hide(); }
+    bool AnyOverlayVisible() const;
+    bool IsExcluded(HWND h) const { return std::find(m_excluded.begin(), m_excluded.end(), h) != m_excluded.end(); }
+    void ApplyOpacity() { for (auto& w : m_windows) w->overlay.SetOpacity(m_cfg.opacity); }
+    std::wstring AttachedSummary() const; // "Roblox", "Roblox + 1 more window", or empty
+    void RaisePriority();
+    bool OverlayWanted() const { return m_chain.PassCount() > 0; }
+    bool EffectOn(const GameWindow& w) const { return m_enabled && !w.off; }
     void LaunchTarget();
     void CheckHotReload();
 
@@ -60,6 +102,7 @@ private:
     bool PresetIsNone() const { return m_chain.PresetPath().empty(); }
     void CyclePreset(int dir);
     void SetEnabled(bool enabled);
+    void ToggleEffect();
     void ReloadProfile();
     void RegisterHotkeys();
     void UnregisterHotkeys();
@@ -86,7 +129,6 @@ private:
     std::string EffectName(const std::filesystem::path& effect) const;
     void DrawAttachSection();
     void DrawSaveSection();
-    void DrawUiRemoveSection();
     void SetParamOverride(const std::string& name, float value);
     void RemoveParamOverride(const std::string& name);
     bool SaveToProfile();
@@ -105,49 +147,23 @@ private:
 
     ComPtr<ID3D11Device> m_device;
     ComPtr<ID3D11DeviceContext> m_ctx;
-    Overlay m_overlay;
-    WindowCapture m_capture;
-    TargetTracker m_tracker;
     ShaderChain m_chain;
     Tray m_tray;
-    Streamline m_streamline;
-    DlssPass m_dlss;
-    XessPass m_xess;
-    UiRemover m_ui;
-    NeuralFill m_neural;
-    UiBoxEditor m_boxEditor;
-    bool m_boxEditRequested = false;
-    bool m_boxEditTest = false;           // SHADERLENS_TEST_BOXEDITOR: open after attaching, never take focus
-    bool m_boxEditTestDone = false;
     bool m_panelTest = false;             // SHADERLENS_TEST_PANEL: open the panel after attaching, without focus
-    ULONGLONG m_boxEditorRefresh = 0;
-    unsigned long long m_captureSeq = 0; // bumps on every new game frame
 
-    // Remove UI section of the panel
-    int m_uiSelected = -1;
-    bool m_uiDragging = false;
-    float m_uiDragX = 0, m_uiDragY = 0;  // drag start, 0..1 of the image
-    bool m_uiThumbResult = false;        // preview shows the result instead of the original
-    ULONGLONG m_uiThumbTime = 0;
-
-    // Latest captured frame (full window) and the cropped client area fed to the shaders.
-    ComPtr<ID3D11Texture2D> m_frameCopy;
-    UINT m_frameW = 0, m_frameH = 0;
-    ComPtr<ID3D11Texture2D> m_original;
-    ComPtr<ID3D11ShaderResourceView> m_originalSrv;
-    UINT m_origW = 0, m_origH = 0;
-    bool m_haveFrame = false;
-    TargetGeometry m_geo{};
+    static constexpr size_t kMaxWindows = 16;
+    std::vector<std::unique_ptr<GameWindow>> m_windows; // first = the one attached first
+    std::vector<HWND> m_excluded;         // matching windows you detached by hand: they don't rejoin
+    HWND m_panelGame = nullptr;           // the window the settings panel is over
+    ULONGLONG m_lastJoinScan = 0;
 
     bool m_enabled = true;
-    bool m_needsRender = false;
-    bool m_manualTarget = false;
-    std::wstring m_targetTitle;
     std::wstring m_pendingShot; // PNG path to write on the next rendered frame
+    HWND m_shotGame = nullptr;  // ...of this window (null = the first one drawn)
     UINT m_frameCount = 0;
     LARGE_INTEGER m_qpcFreq{}, m_qpcStart{};
-    ULONGLONG m_lastSearch = 0, m_lastPoll = 0, m_lastReloadCheck = 0, m_waitStart = 0;
-    LONGLONG m_lastRenderQpc = 0;
+    ULONGLONG m_lastSearch = 0, m_lastReloadCheck = 0, m_waitStart = 0;
+    HANDLE m_renderTimer = nullptr;        // wakes the loop when the FPS cap lets a held-back frame through
     bool m_searchedOnce = false;
     DWORD m_launchedPid = 0;
     unsigned long long m_profileTime = 0;
@@ -181,12 +197,10 @@ private:
     std::string m_panelStatus;
     bool m_panelStatusError = false;
     ULONGLONG m_panelStatusTime = 0;
-    UINT m_captureCount = 0, m_renderCount = 0;
+    UINT m_captureCount = 0, m_renderCount = 0; // the panel's window, for its frame rates
     int m_captureFps = 0, m_renderFps = 0;
     ULONGLONG m_fpsWindowStart = 0;
-    // Frame-rate lines in the log: every 10 s for the first minute after attaching, then every 5 min.
-    UINT m_statCapture = 0, m_statRender = 0;
-    ULONGLONG m_statStart = 0, m_attachTime = 0;
+    ULONGLONG m_attachTime = 0;           // when the first window was attached
 };
 
 } // namespace lens

@@ -40,9 +40,9 @@ bool App::LoadChain(const fs::path& preset, std::vector<fs::path> effects) {
         for (auto& [name, value] : m_cfg.params)
             if (!m_chain.SetParam(name, value)) Log(L"Parameter %s not used by this preset", name.c_str());
     }
-    m_needsRender = true;
+    RequestRender();
     UpdateTooltip();
-    UpdateOverlay(); // brings the overlay up (or hides it) right away
+    UpdateOverlays(); // brings the overlays up (or hides them) right away
     return true;
 }
 
@@ -64,107 +64,7 @@ bool App::SetEffects(const std::vector<fs::path>& effects) {
     return true;
 }
 
-void App::ApplyUiRemoveSetting() {
-    UiRemoveSettings s;
-    fs::path path = m_cfg.profilePath.empty() ? DataDir() / L"settings.ini" : m_cfg.profilePath;
-    Ini ini;
-    if (ini.Load(path)) {
-        if (auto v = ini.Get(L"ui_remove", L"enabled")) s.enabled = ParseBool(*v);
-        for (int i = 0; i < UiRemover::kMaxBoxes; ++i) {
-            std::wstring key = L"box" + std::to_wstring(i);
-            auto v = ini.Get(L"ui_remove", key);
-            if (!v) continue;
-            UiBox b;
-            if (swscanf_s(v->c_str(), L"%f %f %f %f", &b.x, &b.y, &b.w, &b.h) != 4 || b.w <= 0 || b.h <= 0) continue;
-            if (auto m = ini.Get(L"ui_remove", key + L"_manual")) {
-                float a, r, g, bl;
-                if (swscanf_s(m->c_str(), L"%f %f %f %f", &a, &r, &g, &bl) == 4) {
-                    b.manual = true;
-                    b.opacity = a;
-                    b.color[0] = r;
-                    b.color[1] = g;
-                    b.color[2] = bl;
-                }
-            }
-            if (auto k = ini.Get(L"ui_remove", key + L"_keep_text")) b.keepText = ParseBool(*k);
-            if (auto k = ini.Get(L"ui_remove", key + L"_strength")) b.strength = std::clamp((float)_wtof(k->c_str()), 0.3f, 1.3f);
-            auto numbers = [](const std::wstring& text) {
-                std::vector<float> out;
-                std::wistringstream in(text);
-                float f;
-                while (in >> f) out.push_back(f);
-                return out;
-            };
-            if (auto c = ini.Get(L"ui_remove", key + L"_recolour")) { // opacity, then r g b (0..1)
-                std::vector<float> rc = numbers(*c);
-                if (rc.size() >= 4) {
-                    b.recolour = true;
-                    b.recolourOpacity = std::clamp(rc[0], 0.0f, 1.0f);
-                    for (int ch = 0; ch < 3; ++ch) b.recolourColor[ch] = std::clamp(rc[1 + ch], 0.0f, 1.0f);
-                }
-            }
-            if (auto c = ini.Get(L"ui_remove", key + L"_sections")) {
-                std::wstring text = Trim(*c);
-                b.axis = !text.empty() && (text[0] == L'y' || text[0] == L'Y') ? 1 : 0;
-                std::vector<float> starts = numbers(text.substr(text.empty() ? 0 : 1));
-                b.sections.clear();
-                float prev = 0;
-                for (float st : starts) {
-                    if (st <= prev || st >= 1 || (int)b.sections.size() >= UiRemover::kMaxSections - 1) continue;
-                    UiSection sec;
-                    sec.start = prev;
-                    sec.end = st;
-                    b.sections.push_back(sec);
-                    prev = st;
-                }
-                UiSection last;
-                last.start = prev;
-                last.end = 1;
-                b.sections.push_back(last);
-                b.segmented = true;
-            }
-            if (auto c = ini.Get(L"ui_remove", key + L"_measured")) {
-                std::vector<float> vals = numbers(*c);
-                for (size_t k = 0; k < b.sections.size() && (k + 1) * 8 <= vals.size(); ++k) {
-                    const float* f = &vals[k * 8];
-                    UiSection& sec = b.sections[k];
-                    sec.state = std::clamp((int)std::lround(f[0]), 0, 2);
-                    sec.linear = f[1] > 0.5f;
-                    for (int ch = 0; ch < 3; ++ch) {
-                        sec.gain[ch] = f[2 + ch];
-                        sec.offset[ch] = f[5 + ch];
-                    }
-                }
-            } else if (auto old = ini.Get(L"ui_remove", key + L"_blend")) { // older profiles: one blend per box
-                std::vector<float> v6 = numbers(*old);
-                // A saved "no panel" reading (gain ~1) is meaningless: measure again instead.
-                if (v6.size() == 6 && (v6[0] + v6[1] + v6[2]) / 3 < 0.95f) {
-                    UiSection& sec = b.sections[0];
-                    sec.state = 1;
-                    for (int k = 0; k < 3; ++k) {
-                        sec.gain[k] = v6[k];
-                        sec.offset[k] = v6[3 + k];
-                    }
-                }
-            }
-            s.boxes.push_back(b);
-        }
-    }
-    m_ui.SetSettings(s);
-    if (auto v = ini.Get(L"ui_remove", L"show_mask")) { // debug/testing aid; "tests" colours each text test
-        std::wstring mode = ToLower(Trim(*v));
-        m_ui.debugView = mode == L"tests" ? 2 : mode == L"ai" ? 3 : 0;
-        m_ui.showMask = !m_ui.debugView && ParseBool(*v);
-    }
-    m_neural.enabled = true;
-    if (auto v = ini.Get(L"ui_remove", L"ai_fill")) m_neural.enabled = ParseBool(*v, true);
-    m_uiSelected = -1;
-    if (s.enabled && !s.boxes.empty())
-        Log(L"Remove UI: %zu box%s from %s", s.boxes.size(), s.boxes.size() == 1 ? L"" : L"es", path.filename().c_str());
-}
-
 void App::ApplyPresetSetting() {
-    ApplyUiRemoveSetting(); // per-game UI boxes live next to the preset choice
     std::vector<fs::path> effects;
     for (auto& e : m_cfg.effects) {
         fs::path p = ResolveDataPath(e, L"effects", L".preset");
@@ -197,8 +97,23 @@ void App::CyclePreset(int dir) {
 
 void App::SetEnabled(bool enabled) {
     m_enabled = enabled;
-    if (m_enabled) m_needsRender = true;
-    UpdateOverlay();
+    if (m_enabled) { // "on" means on everywhere, including windows switched off on their own
+        for (auto& w : m_windows) w->off = false;
+        RequestRender();
+    }
+    UpdateOverlays();
+    UpdateTooltip();
+}
+
+// The toggle hotkey: with several windows it switches just the one you're using; otherwise (or
+// when everything is off) it switches the effect as a whole.
+void App::ToggleEffect() {
+    GameWindow* w = m_windows.size() > 1 && m_enabled ? FocusedWindow() : nullptr;
+    if (!w) { SetEnabled(!m_enabled); return; }
+    w->off = !w->off;
+    w->needsRender = true;
+    Log(L"Effect %s for \"%s\"", w->off ? L"off" : L"on", w->title.c_str());
+    UpdateOverlay(*w);
     UpdateTooltip();
 }
 
@@ -217,11 +132,16 @@ void App::ReloadProfile() {
     UnregisterHotkeys();
     m_cfg = std::move(cfg);
     RegisterHotkeys();
-    m_overlay.SetOpacity(m_cfg.opacity);
-    if (targetChanged && !m_manualTarget) DetachTarget();
+    ApplyOpacity();
+    if (targetChanged) { // windows matched by the old target go; ones you picked by hand stay
+        std::vector<HWND> matched;
+        for (auto& w : m_windows)
+            if (!w->manual) matched.push_back(w->hwnd);
+        for (HWND h : matched) RemoveWindow(h);
+    }
 
     ApplyPresetSetting();
-    UpdateOverlay();
+    UpdateOverlays();
 }
 
 void App::RegisterHotkeys() {
@@ -282,12 +202,12 @@ void App::FireHotkey(int id, bool viaPoll) {
     Log(L"Hotkey %s (%s)", hk ? hk->text.c_str() : L"?", viaPoll ? L"key poll" : L"RegisterHotKey");
 
     switch (id) {
-    case HK_TOGGLE: SetEnabled(!m_enabled); break;
+    case HK_TOGGLE: ToggleEffect(); break;
     case HK_NEXT: CyclePreset(+1); break;
     case HK_PREV: CyclePreset(-1); break;
     case HK_RELOAD: if (m_chain.PassCount()) LoadChain(m_chain.PresetPath(), m_chain.Effects()); break;
     case HK_QUIT: m_running = false; break;
-    case HK_SCREENSHOT: if (m_overlay.Visible()) RequestScreenshot(); break;
+    case HK_SCREENSHOT: if (AnyOverlayVisible()) RequestScreenshot(); break;
     case HK_PANEL: TogglePanel(); break;
     }
 }
@@ -301,14 +221,23 @@ void App::RequestScreenshot() {
     wchar_t name[64];
     swprintf_s(name, L"ShaderLens_%04d%02d%02d_%02d%02d%02d.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     m_pendingShot = (dir / name).wstring();
-    m_needsRender = true;
+    GameWindow* w = FocusedWindow(); // the window you're using; otherwise the first one drawn
+    m_shotGame = w && w->overlay.Visible() ? w->hwnd : nullptr;
+    RequestRender();
+}
+
+bool App::AnyOverlayVisible() const {
+    for (auto& w : m_windows)
+        if (w->overlay.Visible()) return true;
+    return false;
 }
 
 void App::UpdateTooltip() {
     std::wstring tip = L"ShaderLens";
     if (!m_chain.PresetPath().empty()) tip += L" - " + m_chain.PresetPath().stem().wstring();
     if (size_t n = m_chain.Effects().size()) tip += L" + " + std::to_wstring(n) + (n == 1 ? L" effect" : L" effects");
-    tip += m_targetTitle.empty() ? L"\nWaiting for window" : L"\n" + m_targetTitle;
+    std::wstring attached = AttachedSummary();
+    tip += attached.empty() ? L"\nWaiting for window" : L"\n" + attached;
     if (!m_enabled) tip += L" (off)";
     m_tray.SetTooltip(tip);
 }
@@ -320,7 +249,9 @@ static std::wstring MenuLabel(const std::wstring& text, const Hotkey& hk) {
 void App::ShowTrayMenu() {
     HMENU menu = CreatePopupMenu();
 
-    std::wstring status = m_targetTitle.empty() ? L"Waiting for target window..." : L"Attached: " + m_targetTitle;
+    std::wstring status = m_windows.empty() ? L"Waiting for target window..."
+                          : m_windows.size() == 1 ? L"Attached: " + m_windows.front()->title
+                                                  : L"Attached to " + std::to_wstring(m_windows.size()) + L" windows";
     if (status.size() > 60) status = status.substr(0, 57) + L"...";
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status.c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -344,12 +275,13 @@ void App::ShowTrayMenu() {
         std::wstring label = w.title.empty() ? L"(untitled)" : w.title;
         if (label.size() > 50) label = label.substr(0, 47) + L"...";
         label += L"  [" + w.exe + L"]";
-        AppendMenuW(windows, MF_STRING | (w.hwnd == m_tracker.Hwnd() ? MF_CHECKED : 0),
+        AppendMenuW(windows, MF_STRING | (WindowFor(w.hwnd) ? MF_CHECKED : 0),
                     ID_WINDOW_BASE + (UINT)m_menuWindows.size(), label.c_str());
         m_menuWindows.push_back(w.hwnd);
     }
     AppendMenuW(windows, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(windows, MF_STRING | (m_tracker.Hwnd() ? 0 : MF_GRAYED), ID_DETACH, L"Detach");
+    AppendMenuW(windows, MF_STRING | (m_windows.empty() ? MF_GRAYED : 0), ID_DETACH,
+                m_windows.size() > 1 ? L"Detach all" : L"Detach");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)windows, L"Attach to window");
 
     HMENU show = CreatePopupMenu();
@@ -362,7 +294,7 @@ void App::ShowTrayMenu() {
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)show, L"Show overlay");
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (m_overlay.Visible() ? 0 : MF_GRAYED), ID_SCREENSHOT,
+    AppendMenuW(menu, MF_STRING | (AnyOverlayVisible() ? 0 : MF_GRAYED), ID_SCREENSHOT,
                 MenuLabel(L"Save screenshot", m_cfg.hkScreenshot).c_str());
     AppendMenuW(menu, MF_STRING, ID_RELOAD, MenuLabel(L"Reload shaders", m_cfg.hkReload).c_str());
     AppendMenuW(menu, MF_STRING | (m_chain.PresetPath().empty() ? MF_GRAYED : 0), ID_EDIT_PRESET, L"Edit current preset");
@@ -385,8 +317,16 @@ void App::OnCommand(UINT id) {
         ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + p.wstring() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
     };
     if (id >= ID_WINDOW_BASE && id < ID_WINDOW_BASE + m_menuWindows.size()) {
+        // Ticking a window adds it; unticking it stops drawing over it (and it won't rejoin).
         HWND h = m_menuWindows[id - ID_WINDOW_BASE];
-        if (IsWindow(h)) AttachToWindow(h, true);
+        if (WindowFor(h)) {
+            if (m_windows.size() == 1) { OnCommand(ID_DETACH); return; }
+            RemoveWindow(h);
+            m_excluded.push_back(h);
+            Log(L"Detached one window by hand");
+        } else if (IsWindow(h)) {
+            AddWindow(h, true);
+        }
         return;
     }
     if (id >= ID_PRESET_BASE && id < ID_PRESET_BASE + m_presets.size()) {
@@ -400,14 +340,15 @@ void App::OnCommand(UINT id) {
     case ID_PRESET_NONE: ClearPreset(true); break;
     case ID_RELOAD: if (m_chain.PassCount()) LoadChain(m_chain.PresetPath(), m_chain.Effects()); break;
     case ID_DETACH:
-        DetachTarget();
+        DetachAll();
+        m_excluded.clear();
         m_cfg.target = {};
         m_launchedPid = 0;
         m_autoMode = false; // an explicit Detach means "stop"; don't jump straight back on
         break;
-    case ID_SHOW_FG: m_cfg.showWhen = ShowWhen::Foreground; UpdateOverlay(); break;
-    case ID_SHOW_VISIBLE: m_cfg.showWhen = ShowWhen::Visible; m_overlay.Hide(); UpdateOverlay(); break;
-    case ID_SHOW_ALWAYS: m_cfg.showWhen = ShowWhen::Always; m_overlay.Hide(); UpdateOverlay(); break;
+    case ID_SHOW_FG: m_cfg.showWhen = ShowWhen::Foreground; UpdateOverlays(); break;
+    case ID_SHOW_VISIBLE: m_cfg.showWhen = ShowWhen::Visible; HideOverlays(); UpdateOverlays(); break;
+    case ID_SHOW_ALWAYS: m_cfg.showWhen = ShowWhen::Always; HideOverlays(); UpdateOverlays(); break;
     case ID_EDIT_PRESET: edit(m_chain.PresetPath()); break;
     case ID_EDIT_PROFILE: edit(m_cfg.profilePath); break;
     case ID_OPEN_FOLDER: ShellExecuteW(nullptr, L"open", DataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;

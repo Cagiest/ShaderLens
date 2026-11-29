@@ -4,19 +4,22 @@
 
 namespace lens {
 
-static TargetTracker* g_tracker = nullptr; // WinEvent callbacks have no user pointer
+// WinEvent callbacks have no user pointer, so each hook is looked up here. All hooks run on the
+// thread that set them (out-of-context hooks are delivered through its message loop), so no lock.
+static std::vector<std::pair<HWINEVENTHOOK, TargetTracker*>> g_hooks;
 
 bool TargetTracker::Attach(HWND hwnd) {
     Detach();
     if (!IsWindow(hwnd)) return false;
     m_hwnd = hwnd;
     GetWindowThreadProcessId(hwnd, &m_pid);
-    g_tracker = this;
 
     const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
     auto hook = [&](DWORD from, DWORD to, DWORD pid) {
-        if (HWINEVENTHOOK h = SetWinEventHook(from, to, nullptr, WinEventProc, pid, 0, flags))
+        if (HWINEVENTHOOK h = SetWinEventHook(from, to, nullptr, WinEventProc, pid, 0, flags)) {
             m_hooks.push_back(h);
+            g_hooks.emplace_back(h, this);
+        }
     };
     hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, m_pid);
     hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, m_pid); // destroy, show, hide
@@ -30,14 +33,16 @@ bool TargetTracker::Attach(HWND hwnd) {
 void TargetTracker::Detach() {
     for (auto h : m_hooks) UnhookWinEvent(h);
     m_hooks.clear();
+    std::erase_if(g_hooks, [this](auto& e) { return e.second == this; });
     m_hwnd = nullptr;
     m_pid = 0;
-    if (g_tracker == this) g_tracker = nullptr;
 }
 
-void CALLBACK TargetTracker::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,
+void CALLBACK TargetTracker::WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject,
                                           LONG idChild, DWORD, DWORD) {
-    TargetTracker* t = g_tracker;
+    TargetTracker* t = nullptr;
+    for (auto& [h, owner] : g_hooks)
+        if (h == hook) { t = owner; break; }
     if (!t || !t->m_hwnd) return;
     if (event == EVENT_SYSTEM_FOREGROUND) { t->m_dirty = true; return; }
     if (hwnd != t->m_hwnd) return;

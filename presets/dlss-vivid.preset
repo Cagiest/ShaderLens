@@ -1,9 +1,0 @@
-description = DLSS (DLAA) followed by the vivid colour grade and sharpening (needs an RTX GPU)
-shaders = 3
-shader0 = builtin:dlss
-shader1 = ../shaders/sharpen.hlsl
-shader2 = ../shaders/color-grade.hlsl
-SHARPNESS = 0.35
-CONTRAST = 1.08
-SATURATION = 1.15
-VIBRANCE = 0.35

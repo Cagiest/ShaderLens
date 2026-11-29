@@ -14,9 +14,7 @@ class Overlay {
 public:
     ~Overlay();
 
-    // swapChainFactory: Streamline's DXGI factory when DLSS is active (so it sees each present), else null.
-    bool Create(HINSTANCE inst, ID3D11Device* device, bool excludeFromCapture, int opacityPercent,
-                IDXGIFactory2* swapChainFactory = nullptr);
+    bool Create(HINSTANCE inst, ID3D11Device* device, bool excludeFromCapture, int opacityPercent);
     void Destroy();
     void SetOpacity(int percent);
 
@@ -38,6 +36,8 @@ public:
     UINT Height() const { return m_height; }
     HWND Hwnd() const { return m_hwnd; }
 
+    // vsync = wait for the next refresh. Otherwise the newest frame replaces any not yet shown, so
+    // Windows always composes the latest one (no added queue, and no tearing: DWM still composes).
     void Present(bool vsync);
 
 private:
@@ -50,7 +50,6 @@ private:
     UINT m_width = 0, m_height = 0;
     RECT m_rect{};
     bool m_visible = false;
-    bool m_tearing = false;
 };
 
 } // namespace lens

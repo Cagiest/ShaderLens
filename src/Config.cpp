@@ -63,7 +63,7 @@ bool ApplyConfigKey(Config& cfg, const std::wstring& sectionIn, const std::wstri
         cfg.params.emplace_back(keyIn, (float)_wtof(value.c_str()));
         return true;
     }
-    if (section == L"ui_remove") return true; // read by the UI remover itself (App::ApplyUiRemoveSetting)
+    if (section == L"ui_remove") return true; // Remove UI was removed; old profiles may still have it
     if (section == L"hotkeys") {
         Hotkey* hk = key == L"toggle" ? &cfg.hkToggle
                    : key == L"next_preset" ? &cfg.hkNext
@@ -121,7 +121,7 @@ bool ApplyConfigKey(Config& cfg, const std::wstring& sectionIn, const std::wstri
     else if (key == L"tray") cfg.tray = ParseBool(value, true);
     else if (key == L"hot_reload") cfg.hotReload = ParseBool(value, true);
     else if (key == L"start_disabled") cfg.startDisabled = ParseBool(value);
-    else if (key == L"streamline") cfg.streamline = ParseBool(value, true);
+    else if (key == L"streamline") { /* DLSS was removed; accepted so old settings load quietly */ }
     else if (key == L"dump_frame") cfg.dumpFrame = value;
     else if (key == L"panel_snapshot") cfg.panelSnapshot = value;
     else if (key == L"name" || key == L"description") { /* informational */ }
@@ -178,7 +178,7 @@ bool BuildConfig(int argc, wchar_t** argv, Config& cfg, std::wstring& err) {
     // Flags that take no value, mapped to (key, value).
     static const std::map<std::wstring, std::pair<std::wstring, std::wstring>> flags = {
         {L"wait", {L"wait", L"1"}}, {L"no-wait", {L"wait", L"0"}},
-        {L"no-vsync", {L"vsync", L"0"}}, {L"no-hotkeys", {L"hotkeys", L"0"}},
+        {L"vsync", {L"vsync", L"1"}}, {L"no-vsync", {L"vsync", L"0"}}, {L"no-hotkeys", {L"hotkeys", L"0"}},
         {L"no-tray", {L"tray", L"0"}}, {L"no-hot-reload", {L"hot_reload", L"0"}},
         {L"exclude-from-capture", {L"exclude_from_capture", L"1"}},
         {L"include-titlebar", {L"include_titlebar", L"1"}},
@@ -275,7 +275,7 @@ Behaviour:
 
 Output:
   --fps-cap <n>             Limit overlay redraws per second (0 = unlimited)
-  --no-vsync                Present without vsync (lower latency, may tear)
+  --vsync                   Wait for the next refresh before showing each frame (adds lag)
   --opacity <1-100>         Blend the effect over the original game image
   --include-titlebar        Cover the whole window instead of the client area
   --capture-cursor          Include the mouse cursor in the captured image
