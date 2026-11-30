@@ -1,13 +1,11 @@
 #pragma once
-#include "Capture.h"
 #include "Config.h"
-#include "GpuTimer.h"
-#include "Overlay.h"
 #include "Panel.h"
 #include "ShaderChain.h"
 #include "TargetTracker.h"
 #include "Tray.h"
 #include "WindowFinder.h"
+#include "WindowRenderer.h"
 #include <algorithm>
 #include <filesystem>
 #include <memory>
@@ -16,37 +14,14 @@
 
 namespace lens {
 
-// One window ShaderLens draws over: its capture, its glass layer (the overlay) and the images the
-// shaders work on. Every window that matches the target (e.g. each open Roblox) gets one; they all
-// share the settings and the compiled shader chain.
+// One window ShaderLens draws over. Every window that matches the target (e.g. each open Roblox)
+// gets one; they all share the settings and the compiled shader chain. Its capture, overlay and
+// shading run on a thread of its own (WindowRenderer), so windows never wait for each other.
 struct GameWindow {
     HWND hwnd = nullptr;
     std::wstring title;  // for the log, the tray and the panel
     bool manual = false; // picked by hand, not matched by the target or profile
-    bool off = false;    // effect switched off for just this window (toggle hotkey while it's focused)
-
-    WindowCapture capture;
-    TargetTracker tracker;
-    Overlay overlay;
-    ShaderChain::Targets images; // the chain's in-between images, sized for this window
-
-    // The client area from the newest captured frame: the shaders' input.
-    ComPtr<ID3D11Texture2D> original;
-    ComPtr<ID3D11ShaderResourceView> originalSrv;
-    UINT origW = 0, origH = 0;
-    bool haveFrame = false;
-    bool needsRender = false;
-    TargetGeometry geo{};
-    UINT frames = 0;
-    LONGLONG lastRenderQpc = 0;
-    ULONGLONG captureRetry = 0; // last failed capture start (retried every 2 s)
-    ULONGLONG lastPoll = 0, attachTime = 0;
-
-    // Frame-rate lines in the log: every 10 s for the first minute after attaching, then every 5 min.
-    UINT statCapture = 0, statRender = 0, statReplaced = 0;
-    double statWakeMs = 0, statWakeMax = 0, statWorkMs = 0, statWorkMax = 0; // sums and maxima
-    LONGLONG pullQpc = 0, arrivalQpc = 0; // when the frame being drawn arrived / was picked up
-    ULONGLONG statStart = 0;
+    std::unique_ptr<WindowRenderer> renderer;
 };
 
 class App {
@@ -67,21 +42,16 @@ private:
     GameWindow* WindowFor(HWND hwnd) const;
     GameWindow* FocusedWindow() const;    // the attached window you're using (or the panel's), if any
     GameWindow* PanelWindow() const;      // the window the settings panel belongs to
-    void TickWindow(GameWindow& w, ULONGLONG now, LONGLONG& timerWait, bool& polled);
-    void LogRates(GameWindow& w, ULONGLONG now);
-    void UpdateOverlay(GameWindow& w);
-    void UpdateOverlays();
-    bool PullFrame(GameWindow& w);        // copies the window's client area of the newest frame into w.original
-    void RenderFrame(GameWindow& w);
-    void RequestRender() { for (auto& w : m_windows) w->needsRender = true; }
-    void HideOverlays() { for (auto& w : m_windows) w->overlay.Hide(); }
+    // Hands the current settings to every window's render thread (cheap when nothing changed, so
+    // the loop calls it every pass; `force` also makes every window redraw).
+    void PublishSettings(bool force = false);
+    void RequestRender() { PublishSettings(true); }
+    void UpdateOverlays() { PublishSettings(); }
     bool AnyOverlayVisible() const;
     bool IsExcluded(HWND h) const { return std::find(m_excluded.begin(), m_excluded.end(), h) != m_excluded.end(); }
-    void ApplyOpacity() { for (auto& w : m_windows) w->overlay.SetOpacity(m_cfg.opacity); }
     std::wstring AttachedSummary() const; // "Roblox", "Roblox + 1 more window", or empty
     void RaisePriority();
     bool OverlayWanted() const { return m_chain.PassCount() > 0; }
-    bool EffectOn(const GameWindow& w) const { return m_enabled && !w.off; }
     void LaunchTarget();
     void CheckHotReload();
 
@@ -145,9 +115,10 @@ private:
     bool m_running = true;
     int m_exitCode = 0;
 
-    ComPtr<ID3D11Device> m_device;
+    ComPtr<ID3D11Device> m_device;        // the settings panel's; each window has its own
     ComPtr<ID3D11DeviceContext> m_ctx;
-    ShaderChain m_chain;
+    ShaderChain m_chain;                  // compiled here once; windows build theirs from it
+    RenderShared m_shared;                // settings and requests for the windows' render threads
     Tray m_tray;
     bool m_panelTest = false;             // SHADERLENS_TEST_PANEL: open the panel after attaching, without focus
 
@@ -158,12 +129,7 @@ private:
     ULONGLONG m_lastJoinScan = 0;
 
     bool m_enabled = true;
-    std::wstring m_pendingShot; // PNG path to write on the next rendered frame
-    HWND m_shotGame = nullptr;  // ...of this window (null = the first one drawn)
-    UINT m_frameCount = 0;
-    LARGE_INTEGER m_qpcFreq{}, m_qpcStart{};
-    ULONGLONG m_lastSearch = 0, m_lastReloadCheck = 0, m_waitStart = 0;
-    HANDLE m_renderTimer = nullptr;        // wakes the loop when the FPS cap lets a held-back frame through
+    ULONGLONG m_lastSearch = 0, m_lastReloadCheck = 0, m_waitStart = 0, m_lastPanelPlace = 0;
     bool m_searchedOnce = false;
     DWORD m_launchedPid = 0;
     unsigned long long m_profileTime = 0;
@@ -186,7 +152,6 @@ private:
 
     // Settings panel state
     Panel m_panel;
-    GpuTimer m_gpuTimer;
     bool m_compare = false;
     float m_compareSplit = 0.5f;
     bool m_panelDirty = false;
@@ -197,7 +162,8 @@ private:
     std::string m_panelStatus;
     bool m_panelStatusError = false;
     ULONGLONG m_panelStatusTime = 0;
-    UINT m_captureCount = 0, m_renderCount = 0; // the panel's window, for its frame rates
+    uint64_t m_captureBase = 0, m_renderBase = 0; // the panel's window's frame totals at m_fpsWindowStart
+    HWND m_fpsGame = nullptr;
     int m_captureFps = 0, m_renderFps = 0;
     ULONGLONG m_fpsWindowStart = 0;
     ULONGLONG m_attachTime = 0;           // when the first window was attached

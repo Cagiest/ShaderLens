@@ -27,8 +27,10 @@ ShaderLens --process notepad.exe --preset retro-pixel --show-when visible
   flip-model swap chain. Mouse and keyboard go straight through to the game.
 * **Tracking**: out-of-context `SetWinEventHook` listeners, plus a 100 ms safety poll.
 * **Made to keep up**: each frame is drawn the moment Windows delivers it (one GPU copy, then the
-  passes) and shown without waiting for vsync, so the newest frame is always the one on screen. The
-  render thread runs at games' scheduling priority (MMCSS) and the GPU queues at most one frame.
+  passes) and shown without waiting for vsync, so the newest frame is always the one on screen. Each
+  window is drawn on its own thread with its own GPU device, so windows never wait for each other
+  or for the tray and settings panel. Those threads run at games' scheduling priority (MMCSS) and
+  each GPU queue holds at most one frame.
   With preset None (or the effect off) capture stops entirely, so the game runs exactly as without
   ShaderLens. The log reports frame rates, frames that were replaced before they could be drawn, and
   how long each frame took, every 10 s for the first minute after attaching.
@@ -79,8 +81,8 @@ All of them share one set of settings (preset, effects, parameters, show mode). 
 and the screenshot hotkey act on the window you're using, and the panel moves to whichever one you
 switch to. The toggle hotkey switches the effect for just that window (the panel's **On this
 window**); **Enabled (all windows)** and the tray's **Effect enabled** switch all of them. Each extra
-window costs one more capture and its share of GPU time (about 1 ms per frame for a typical
-preset). Windows smaller than 320×200, and dialogs or popups that belong to another window, don't
+window costs one more capture, one more thread and its share of GPU time (about 1 ms per frame
+for a typical preset), and never slows the others down. Windows smaller than 320×200, and dialogs or popups that belong to another window, don't
 join. Started with no target, ShaderLens uses one profile at a time: the first game it finds,
 plus that game's other windows.
 
@@ -216,7 +218,8 @@ the next time you open it. `ShaderLens --validate` compiles every preset and eff
 
 | File | Role |
 |---|---|
-| `src/App.cpp` | Main loop: find target → capture → crop → render → present |
+| `src/App.cpp` | Main loop: find the target's windows, start and stop their threads, hand them the settings |
+| `src/WindowRenderer.cpp` | One window's thread and GPU device: capture → crop → render → present |
 | `src/AppUi.cpp` | Tray menu, hotkeys, preset cycling, profile hot-reload |
 | `src/AppPanel.cpp` | Settings panel UI (ImGui widgets), open/close and focus handoff |
 | `src/AppPanelSave.cpp` | Save to profile, create profile, save as preset |

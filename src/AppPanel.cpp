@@ -32,7 +32,7 @@ void App::OpenPanel(bool takeFocus) {
     GameWindow* game = FocusedWindow();
     if (!game) game = PanelWindow();
     m_panelGame = game ? game->hwnd : nullptr;
-    if (game && game->tracker.IsAlive() && !IsIconic(game->hwnd) && game->tracker.GetGeometry(m_cfg.includeTitleBar, g)) {
+    if (game && IsWindow(game->hwnd) && !IsIconic(game->hwnd) && GetWindowGeometry(game->hwnd, m_cfg.includeTitleBar, g)) {
         area = g.overlayRect;
         dpiSource = game->hwnd;
     } else {
@@ -46,9 +46,8 @@ void App::OpenPanel(bool takeFocus) {
     RefreshEffectList();
     m_panelCloseRequested = false;
     m_panel.Open(m_inst, m_device.Get(), m_ctx.Get(), area, dpiSource, takeFocus);
-    m_captureCount = m_renderCount = 0;
-    m_fpsWindowStart = GetTickCount64();
-    for (auto& w : m_windows) w->lastPoll = 0; // re-check overlay visibility now that the panel holds focus
+    m_fpsGame = nullptr; // frame rates start counting afresh
+    PublishSettings();   // the windows re-check their overlays now that the panel holds focus
     PlacePanel();
 }
 
@@ -57,16 +56,14 @@ void App::PlacePanel() {
     // With several windows attached, the panel moves to whichever one you switch to.
     if (GameWindow* focused = WindowFor(GetForegroundWindow()); focused && focused->hwnd != m_panelGame) {
         m_panelGame = focused->hwnd;
-        m_captureCount = m_renderCount = 0;
-        m_fpsWindowStart = GetTickCount64();
-        if (m_compare) RequestRender(); // the split view moves with it
+        PublishSettings(); // the split view and GPU timing move with it
     }
     GameWindow* gw = PanelWindow();
-    if (!gw || !gw->tracker.IsAlive()) return; // not attached: it stays where it opened
+    if (!gw || !IsWindow(gw->hwnd)) return; // not attached: it stays where it opened
     HWND game = gw->hwnd;
     TargetGeometry g{};
     bool show = !IsIconic(game) && IsWindowVisible(game) && !IsWindowCloaked(game) &&
-                gw->tracker.GetGeometry(m_cfg.includeTitleBar, g);
+                GetWindowGeometry(game, m_cfg.includeTitleBar, g);
     if (show && m_cfg.showWhen == ShowWhen::Foreground) {
         // Goes away with the game when you switch apps; our own windows (the panel, the tray
         // menu) count as the game.
@@ -77,8 +74,9 @@ void App::PlacePanel() {
     }
     m_panel.Follow(show ? &g.overlayRect : nullptr);
     if (!show) return;
-    // UpdateOverlay has already put the overlay above the game; the panel goes above both.
-    m_panel.KeepAbove(gw->overlay.Visible() ? gw->overlay.Hwnd() : game, m_cfg.showWhen != ShowWhen::Visible);
+    // The window's thread keeps its overlay just above the game; the panel goes above both.
+    HWND overlay = gw->renderer->OverlayVisible() ? gw->renderer->OverlayHwnd() : nullptr;
+    m_panel.KeepAbove(overlay ? overlay : game, m_cfg.showWhen != ShowWhen::Visible);
 }
 
 void App::ClosePanel(bool returnFocusToGame) {
@@ -86,23 +84,34 @@ void App::ClosePanel(bool returnFocusToGame) {
     m_confirmOverwrite = false;
     // Hand focus back first so the game (not some random window) becomes active.
     GameWindow* game = PanelWindow();
-    if (returnFocusToGame && game && game->tracker.IsAlive()) SetForegroundWindow(game->hwnd);
+    if (returnFocusToGame && game && IsWindow(game->hwnd)) SetForegroundWindow(game->hwnd);
     m_panel.Close();
-    if (m_compare) { m_compare = false; RequestRender(); }
-    for (auto& w : m_windows) w->lastPoll = 0;
+    m_compare = false;
+    RequestRender(); // overlays re-check without the panel (and drop the split view)
 }
 
 void App::RenderPanel() {
     if (!m_panel.IsOpen()) return;
     if (m_panel.ConsumeCloseRequest()) { ClosePanel(true); return; } // user clicked the panel's X
 
+    // Frame rates of the panel's window, from its thread's running totals.
     ULONGLONG now = GetTickCount64();
-    if (now - m_fpsWindowStart >= 1000) {
-        double secs = (double)(now - m_fpsWindowStart) / 1000.0;
-        m_captureFps = (int)std::lround(m_captureCount / secs);
-        m_renderFps = (int)std::lround(m_renderCount / secs);
-        m_captureCount = m_renderCount = 0;
-        m_fpsWindowStart = now;
+    if (GameWindow* g = PanelWindow()) {
+        uint64_t cap = g->renderer->Captured(), ren = g->renderer->Rendered();
+        if (g->hwnd != m_fpsGame) {
+            m_fpsGame = g->hwnd;
+            m_captureBase = cap;
+            m_renderBase = ren;
+            m_captureFps = m_renderFps = 0;
+            m_fpsWindowStart = now;
+        } else if (now - m_fpsWindowStart >= 1000) {
+            double secs = (double)(now - m_fpsWindowStart) / 1000.0;
+            m_captureFps = (int)std::lround((cap - m_captureBase) / secs);
+            m_renderFps = (int)std::lround((ren - m_renderBase) / secs);
+            m_captureBase = cap;
+            m_renderBase = ren;
+            m_fpsWindowStart = now;
+        }
     }
     m_panel.Frame([this] { DrawPanel(); });
     if (m_panelCloseRequested) {
@@ -161,11 +170,9 @@ void App::DrawPanel() {
         if (GameWindow* game = PanelWindow(); game && m_windows.size() > 1) {
             // Settings are shared; only on/off can differ per window.
             ImGui::BeginDisabled(!m_enabled);
-            bool here = !game->off;
+            bool here = !game->renderer->Off();
             if (ImGui::Checkbox("On this window", &here)) {
-                game->off = !here;
-                game->needsRender = true;
-                UpdateOverlay(*game);
+                game->renderer->SetOff(!here);
                 UpdateTooltip();
             }
             if (m_cfg.hkToggle.Valid()) {
@@ -201,12 +208,11 @@ void App::DrawPanel() {
         int mode = (int)m_cfg.showWhen;
         if (ImGui::Combo("Show", &mode, modes, IM_ARRAYSIZE(modes))) {
             m_cfg.showWhen = (ShowWhen)mode;
-            HideOverlays();
             UpdateOverlays();
             m_panelDirty = true;
         }
         if (ImGui::SliderInt("Opacity", &m_cfg.opacity, 1, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
-            ApplyOpacity();
+            PublishSettings();
             m_panelDirty = true;
         }
         if (ImGui::SliderInt("FPS cap", &m_cfg.fpsCap, 0, 240, m_cfg.fpsCap == 0 ? "off" : "%d fps",
@@ -229,14 +235,15 @@ void App::DrawPanel() {
                 ImGui::TextUnformatted(value.c_str());
             };
             char buf[96];
-            snprintf(buf, sizeof buf, "%.2f ms", m_gpuTimer.Milliseconds());
+            const GameWindow* game = PanelWindow();
+            snprintf(buf, sizeof buf, "%.2f ms", game ? game->renderer->GpuMs() : 0.0f);
             row("Shader GPU time", buf);
             snprintf(buf, sizeof buf, "%d / s", m_captureFps);
             row("Game frames", buf);
             snprintf(buf, sizeof buf, "%d / s", m_renderFps);
             row("Overlay frames", buf);
-            const GameWindow* game = PanelWindow();
-            snprintf(buf, sizeof buf, "%u x %u, %zu pass%s", game ? game->origW : 0, game ? game->origH : 0, m_chain.PassCount(),
+            snprintf(buf, sizeof buf, "%u x %u, %zu pass%s", game ? game->renderer->ImageWidth() : 0,
+                     game ? game->renderer->ImageHeight() : 0, m_chain.PassCount(),
                      m_chain.PassCount() == 1 ? "" : "es");
             row("Image", buf);
             ImGui::EndTable();

@@ -78,7 +78,7 @@ bool App::ActivateProfile(const fs::path& profile) {
     m_args = std::move(args);
     RegisterHotkeys();
     m_profileTime = FileWriteTime(m_cfg.profilePath);
-    ApplyOpacity();
+    PublishSettings();
     ApplyPresetSetting(); // also applies the profile's [params]
     Log(L"Auto mode: using profile %s", profile.filename().c_str());
     return true;
@@ -94,7 +94,7 @@ void App::RestoreBaseConfig() {
     m_cfg = std::move(cfg);
     m_args = m_baseArgs;
     RegisterHotkeys();
-    ApplyOpacity();
+    PublishSettings();
     m_autoProfilesTime = 0; // re-read profiles on the next search
 }
 

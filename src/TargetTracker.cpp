@@ -4,9 +4,10 @@
 
 namespace lens {
 
-// WinEvent callbacks have no user pointer, so each hook is looked up here. All hooks run on the
-// thread that set them (out-of-context hooks are delivered through its message loop), so no lock.
-static std::vector<std::pair<HWINEVENTHOOK, TargetTracker*>> g_hooks;
+// WinEvent callbacks have no user pointer, so each hook is looked up here. Out-of-context hooks
+// are delivered on the thread that set them (through its message loop), and each window's tracker
+// lives on that window's render thread, so every thread keeps its own list and needs no lock.
+static thread_local std::vector<std::pair<HWINEVENTHOOK, TargetTracker*>> g_hooks;
 
 bool TargetTracker::Attach(HWND hwnd) {
     Detach();
@@ -51,18 +52,22 @@ void CALLBACK TargetTracker::WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND 
 }
 
 bool TargetTracker::GetGeometry(bool includeTitleBar, TargetGeometry& out) const {
-    if (!IsAlive()) return false;
+    return IsAlive() && GetWindowGeometry(m_hwnd, includeTitleBar, out);
+}
+
+bool GetWindowGeometry(HWND hwnd, bool includeTitleBar, TargetGeometry& out) {
+    if (!IsWindow(hwnd)) return false;
 
     // The captured frame covers the visible window bounds (no invisible resize borders).
     RECT frame{};
-    if (FAILED(DwmGetWindowAttribute(m_hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))))
-        GetWindowRect(m_hwnd, &frame);
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))))
+        GetWindowRect(hwnd, &frame);
 
     RECT area = frame;
     if (!includeTitleBar) {
         RECT client{};
         POINT tl{0, 0};
-        if (!GetClientRect(m_hwnd, &client) || !ClientToScreen(m_hwnd, &tl)) return false;
+        if (!GetClientRect(hwnd, &client) || !ClientToScreen(hwnd, &tl)) return false;
         RECT c{tl.x, tl.y, tl.x + client.right, tl.y + client.bottom};
         if (!IntersectRect(&area, &c, &frame)) return false;
     }

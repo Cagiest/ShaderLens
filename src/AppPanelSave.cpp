@@ -130,7 +130,7 @@ bool App::SaveAsGlobalDefault() {
 bool App::CreateProfile(const std::wstring& rawName) {
     std::wstring name = SanitizeFileName(rawName);
     GameWindow* game = PanelWindow();
-    if (name.empty() || !game || !game->tracker.IsAlive()) return false;
+    if (name.empty() || !game || !IsWindow(game->hwnd)) return false;
     fs::path dir = DataDir() / L"profiles";
     fs::path path = dir / (name + L".ini");
     std::error_code ec;

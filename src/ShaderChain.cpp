@@ -207,6 +207,7 @@ bool ShaderChain::CompilePass(Pass& pass, std::vector<ShaderParam>& params,
         err = L"CreatePixelShader failed for " + pass.desc.shader.wstring();
         return false;
     }
+    pass.code = code;
 
     // Parameters with the same name are shared across passes, like RetroArch.
     for (auto& p : local) {
@@ -216,14 +217,42 @@ bool ShaderChain::CompilePass(Pass& pass, std::vector<ShaderParam>& params,
         if (idx < 0) { idx = (int)params.size(); params.push_back(p); }
         pass.paramIndex.push_back(idx);
     }
-    if (!local.empty()) {
-        D3D11_BUFFER_DESC bd{};
-        bd.ByteWidth = (UINT)((local.size() * 4 + 15) & ~15u);
-        bd.Usage = D3D11_USAGE_DYNAMIC;
-        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        m_device->CreateBuffer(&bd, nullptr, &pass.paramCB);
+    return CreateParamBuffer(pass);
+}
+
+bool ShaderChain::CreateParamBuffer(Pass& pass) {
+    pass.paramCB.Reset();
+    if (pass.paramIndex.empty()) return true;
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = (UINT)((pass.paramIndex.size() * 4 + 15) & ~15u);
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    return SUCCEEDED(m_device->CreateBuffer(&bd, nullptr, &pass.paramCB));
+}
+
+bool ShaderChain::Build(const CompiledChain& compiled, std::wstring& err) {
+    std::vector<Pass> passes(compiled.passes.size());
+    for (size_t i = 0; i < passes.size(); ++i) {
+        const CompiledChain::Pass& src = compiled.passes[i];
+        Pass& p = passes[i];
+        p.desc = src.desc;
+        p.stage = src.stage;
+        p.code = src.code;
+        p.paramIndex = src.paramIndex;
+        if (!src.code || FAILED(m_device->CreatePixelShader(src.code->GetBufferPointer(), src.code->GetBufferSize(),
+                                                            nullptr, &p.ps)) ||
+            !CreateParamBuffer(p)) {
+            err = L"could not create " + src.desc.shader.filename().wstring() + L" on this GPU device";
+            return false;
+        }
     }
+    m_passes = std::move(passes);
+    m_params = compiled.params;
+    m_presetPath.clear();
+    m_effects.clear();
+    m_watched.clear();
+    m_compiled.reset();
     return true;
 }
 
@@ -247,6 +276,10 @@ bool ShaderChain::Load(const fs::path& presetPath, const std::vector<fs::path>& 
     m_effects = effects;
     m_watched.clear();
     for (auto& p : watched) m_watched.emplace_back(p, FileWriteTime(p));
+    auto compiled = std::make_shared<CompiledChain>();
+    for (auto& p : m_passes) compiled->passes.push_back({p.desc, p.stage, p.code, p.paramIndex});
+    compiled->params = m_params;
+    m_compiled = std::move(compiled);
     std::wstring names;
     for (auto& e : effects) names += (names.empty() ? L"" : L", ") + e.stem().wstring();
     Log(L"Loaded preset %s%s%s (%zu passes, %zu params)", presetPath.empty() ? L"none" : presetPath.filename().c_str(),

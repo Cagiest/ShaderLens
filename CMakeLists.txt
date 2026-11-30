@@ -37,6 +37,7 @@ add_executable(ShaderLens WIN32
     src/Tray.cpp
     src/Screenshot.cpp
     src/DataDir.cpp
+    src/WindowRenderer.cpp
 )
 
 target_compile_definitions(ShaderLens PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)

@@ -3,6 +3,7 @@
 #include <d3d11_1.h>
 #include <wrl/client.h>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,20 @@ struct PassDesc {
     DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
 };
 
+// A loaded chain in a form that belongs to no GPU device: the compiled bytecode and settings of
+// every pass. Each window's render thread builds its own working copy from it on its own device
+// (ShaderChain::Build), without reading or compiling anything. Never changed once published.
+struct CompiledChain {
+    struct Pass {
+        PassDesc desc;
+        int stage = 0;
+        ComPtr<ID3DBlob> code;
+        std::vector<int> paramIndex;
+    };
+    std::vector<Pass> passes;
+    std::vector<ShaderParam> params;
+};
+
 // A multi-pass post-processing chain loaded from a .preset file (slangp-style keys).
 class ShaderChain {
 public:
@@ -52,7 +67,13 @@ public:
         m_presetPath.clear();
         m_effects.clear();
         m_watched.clear();
+        m_compiled.reset();
     }
+
+    // What Load produced, for other devices (null after Clear or before any Load).
+    std::shared_ptr<const CompiledChain> Compiled() const { return m_compiled; }
+    // Makes this chain (on its own device) a copy of `compiled`.
+    bool Build(const CompiledChain& compiled, std::wstring& err);
     const std::vector<std::filesystem::path>& Effects() const { return m_effects; }
     // 0 = the preset, k = Effects()[k - 1].
     int PassStage(size_t i) const { return m_passes[i].stage; }
@@ -99,10 +120,12 @@ private:
     struct Pass {
         PassDesc desc;
         int stage = 0;
+        ComPtr<ID3DBlob> code;
         ComPtr<ID3D11PixelShader> ps;
         std::vector<int> paramIndex; // cbuffer slot -> m_params index
         ComPtr<ID3D11Buffer> paramCB;
     };
+    bool CreateParamBuffer(Pass& pass);
 
     bool CompilePass(Pass& pass, std::vector<ShaderParam>& params,
                      std::vector<std::filesystem::path>& watched, std::wstring& err);
@@ -128,6 +151,7 @@ private:
     std::vector<Pass> m_passes;
     std::vector<ShaderParam> m_params;
     std::vector<std::pair<std::filesystem::path, unsigned long long>> m_watched;
+    std::shared_ptr<const CompiledChain> m_compiled;
 };
 
 } // namespace lens

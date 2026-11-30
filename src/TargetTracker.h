@@ -10,6 +10,9 @@ struct TargetGeometry {
     RECT cropInFrame{}; // the same region, relative to the captured frame's top-left
 };
 
+// Where `hwnd`'s client area (or whole window) is, for the overlay and the settings panel.
+bool GetWindowGeometry(HWND hwnd, bool includeTitleBar, TargetGeometry& out);
+
 // Follows one window: position/size, minimize, focus, cloaking and destruction.
 // Uses out-of-context WinEvent hooks: nothing is injected into the target process,
 // which keeps this compatible with anti-cheat protected games.

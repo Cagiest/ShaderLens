@@ -98,7 +98,7 @@ void App::CyclePreset(int dir) {
 void App::SetEnabled(bool enabled) {
     m_enabled = enabled;
     if (m_enabled) { // "on" means on everywhere, including windows switched off on their own
-        for (auto& w : m_windows) w->off = false;
+        for (auto& w : m_windows) w->renderer->SetOff(false);
         RequestRender();
     }
     UpdateOverlays();
@@ -110,10 +110,9 @@ void App::SetEnabled(bool enabled) {
 void App::ToggleEffect() {
     GameWindow* w = m_windows.size() > 1 && m_enabled ? FocusedWindow() : nullptr;
     if (!w) { SetEnabled(!m_enabled); return; }
-    w->off = !w->off;
-    w->needsRender = true;
-    Log(L"Effect %s for \"%s\"", w->off ? L"off" : L"on", w->title.c_str());
-    UpdateOverlay(*w);
+    bool off = !w->renderer->Off();
+    w->renderer->SetOff(off);
+    Log(L"Effect %s for \"%s\"", off ? L"off" : L"on", w->title.c_str());
     UpdateTooltip();
 }
 
@@ -132,7 +131,7 @@ void App::ReloadProfile() {
     UnregisterHotkeys();
     m_cfg = std::move(cfg);
     RegisterHotkeys();
-    ApplyOpacity();
+    PublishSettings();
     if (targetChanged) { // windows matched by the old target go; ones you picked by hand stay
         std::vector<HWND> matched;
         for (auto& w : m_windows)
@@ -220,16 +219,9 @@ void App::RequestScreenshot() {
     GetLocalTime(&t);
     wchar_t name[64];
     swprintf_s(name, L"ShaderLens_%04d%02d%02d_%02d%02d%02d.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-    m_pendingShot = (dir / name).wstring();
     GameWindow* w = FocusedWindow(); // the window you're using; otherwise the first one drawn
-    m_shotGame = w && w->overlay.Visible() ? w->hwnd : nullptr;
+    m_shared.RequestShot((dir / name).wstring(), w && w->renderer->OverlayVisible() ? w->hwnd : nullptr, true);
     RequestRender();
-}
-
-bool App::AnyOverlayVisible() const {
-    for (auto& w : m_windows)
-        if (w->overlay.Visible()) return true;
-    return false;
 }
 
 void App::UpdateTooltip() {
@@ -347,8 +339,8 @@ void App::OnCommand(UINT id) {
         m_autoMode = false; // an explicit Detach means "stop"; don't jump straight back on
         break;
     case ID_SHOW_FG: m_cfg.showWhen = ShowWhen::Foreground; UpdateOverlays(); break;
-    case ID_SHOW_VISIBLE: m_cfg.showWhen = ShowWhen::Visible; HideOverlays(); UpdateOverlays(); break;
-    case ID_SHOW_ALWAYS: m_cfg.showWhen = ShowWhen::Always; HideOverlays(); UpdateOverlays(); break;
+    case ID_SHOW_VISIBLE: m_cfg.showWhen = ShowWhen::Visible; UpdateOverlays(); break;
+    case ID_SHOW_ALWAYS: m_cfg.showWhen = ShowWhen::Always; UpdateOverlays(); break;
     case ID_EDIT_PRESET: edit(m_chain.PresetPath()); break;
     case ID_EDIT_PROFILE: edit(m_cfg.profilePath); break;
     case ID_OPEN_FOLDER: ShellExecuteW(nullptr, L"open", DataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
@@ -381,6 +373,12 @@ LRESULT App::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_HOTKEY:
         FireHotkey((int)wp, false);
+        return 0;
+    case WM_LENS_WINDOW: // from a window's render thread
+        if (wp == kOverlayRestacked) PlacePanel(); // its overlay moved above the panel
+        return 0;                                  // (kWindowEnded: the next Tick removes it)
+    case WM_LENS_NOTIFY:
+        for (auto& n : m_shared.TakeNotes()) m_tray.Notify(n.title, n.text, n.error);
         return 0;
     case WM_CLOSE:
         m_running = false;
